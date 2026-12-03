@@ -131,6 +131,7 @@ class Scanner {
     var updated = 0;
     var failed = 0;
     var loadFailed = 0;
+    var preservedOnLoadFailure = 0;
     var retried = 0;
     // 每 10 张全量重写快照在几百条记录时是明显浪费，改成「按时间节流」。
     var lastSaveAt = 0;
@@ -233,6 +234,20 @@ class Scanner {
         // 识别是异步的：这期间用户可能已经手改了金额或删了这条记录。
         // 那种情况下扫描必须让位，不能拿旧快照把它写回去。
         if (!_stillOwned(prev)) continue;
+        if (outcome.loadFailed && prev.amountCents != null) {
+          // 读图失败（HEIC 解码/SAF 授权/OOM）!= 「读到了但识别不出金额」。
+          // 已有自动识别金额必须保留，且不能刷新 updatedAt：否则会把这次读图故障
+          // 当成新账单修改，通过 LWW 同步把另一台设备正确的金额也清成 null。
+          store.put(prev.copyWith(
+            name: ref.name,
+            fileModified: ref.modified,
+            deleted: false,
+            thumb: outcome.thumb.isEmpty ? prev.thumb : outcome.thumb,
+          ));
+          preservedOnLoadFailure++;
+          failed++;
+          continue;
+        }
         final next = prev.copyWith(
           name: ref.name,
           amountCents: outcome.cents,
@@ -292,7 +307,12 @@ class Scanner {
 
     final parts = <String>['共 ${all.length} 张，更新 $updated 张'];
     if (failed > 0) parts.add('$failed 张未识别');
-    if (loadFailed > 0) parts.add('$loadFailed 张图片读取失败');
+    if (loadFailed > 0) {
+      parts.add(
+        '$loadFailed 张图片读取失败'
+        '${preservedOnLoadFailure > 0 ? '；已保留 $preservedOnLoadFailure 条原有金额' : ''}',
+      );
+    }
     if (failedFolders.isNotEmpty) {
       final hint = listErrorHint.length > 80
           ? '${listErrorHint.substring(0, 80)}…'
