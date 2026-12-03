@@ -20,6 +20,7 @@ class BillTile extends StatelessWidget {
     required this.onCopy,
     required this.onDelete,
     this.enabled = true,
+    this.disabledHint = '正在扫描/同步，完成后再操作',
     this.compact = false,
   });
 
@@ -36,6 +37,12 @@ class BillTile extends StatelessWidget {
   /// 扫描 / 同步 / 刷新日期在跑时置 false：那时后台正在批量改写账本，
   /// 这一行上的编辑与删除会被批处理的旧快照覆盖，干脆先不让点。
   final bool enabled;
+
+  /// [enabled] 为 false 时的原因（tooltip 用）。
+  ///
+  /// 扫描/同步中要说「完成后再操作」；只读模式要说「改了也不会保存」——
+  /// 同一句提示套在两种场景上，用户会分不清到底是等一等还是根本没戏。
+  final String disabledHint;
 
   /// 窄模式：缩略图、金额、内边距各收一档，360px 宽也能把「金额 + 备注 +
   /// 两个行内按钮」摆在一行里，不横向溢出。
@@ -126,7 +133,7 @@ class BillTile extends StatelessWidget {
             ),
           _roundIcon(
             icon: Icons.delete_outline_rounded,
-            tooltip: enabled ? '删除记录' : '正在扫描/同步，完成后再操作',
+            tooltip: enabled ? '删除记录' : disabledHint,
             onTap: enabled ? onDelete : null,
             foreground: dark ? Palette.darkTextDim : Palette.textDim,
           ),

@@ -80,6 +80,15 @@ class AppController extends ChangeNotifier {
   String get busyLabel => _busyLabel;
   double get busyFraction => _busyFraction;
 
+  /// 只读模式：数据目录 / 数据文件没成功读到，本次运行**绝不写盘**。
+  ///
+  /// 只读时 [BillStore.save] 是 no-op，界面必须常驻提示并把编辑/删除置灰，
+  /// 否则用户的手工修改看起来成功、重启后全部消失。
+  bool get readOnly => store.readOnly;
+
+  /// 只读原因（数据目录不可用 / 文件损坏 / 读取失败），正常为空串。
+  String get readOnlyReason => store.loadWarning;
+
   String _toast = '';
   int _toastSeq = 0;
   String get toast => _toast;
@@ -679,6 +688,23 @@ class AppController extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------- 诊断
+
+  /// 数据目录里的 `.broken-*` 现场备份文件名（只读时设置页「关于」用来指路）。
+  ///
+  /// 列目录失败只返回空列表：这里只负责「告诉用户现场在哪」，
+  /// 不能反过来把设置页弄崩。
+  List<String> get brokenBackups {
+    try {
+      final names = <String>[
+        for (final e in dirs.root.listSync())
+          if (e is File && e.path.contains('.broken-')) e.uri.pathSegments.last,
+      ];
+      names.sort();
+      return names;
+    } catch (_) {
+      return const <String>[];
+    }
+  }
 
   /// 识别诊断：把「读图 → 解码 → 识别」的中间结果摊开。
   ///

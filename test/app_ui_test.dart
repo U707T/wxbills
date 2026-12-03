@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wxbills/src/app/app.dart';
 import 'package:wxbills/src/app/app_controller.dart';
+import 'package:wxbills/src/app/pages/bills_page.dart';
 import 'package:wxbills/src/data/app_dirs.dart';
 import 'package:wxbills/src/data/store.dart';
 import 'package:wxbills/src/model/bill.dart';
@@ -587,6 +588,42 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull, reason: '$width px 宽度下溢出了');
     }
+
+    await cleanup(tester, tmp);
+  });
+
+  testWidgets('只读模式：列表页常驻警示条 + 数据目录路径出口', (tester) async {
+    late Directory tmp;
+    late AppController controller;
+    await tester.runAsync(() async {
+      tmp = await Directory.systemTemp.createTemp('wxbills_ui_ro');
+      final dirs = AppDirs(tmp);
+      await dirs.ensure();
+      // 坏 JSON：读失败 → 只读。只读时 save() 是 no-op，界面必须常驻提示，
+      // 否则用户改完金额以为成功、重启才发现白干。
+      await dirs.dataFile.writeAsString('{not json');
+      final store = BillStore(dirs);
+      await store.load();
+      controller = AppController(
+        dirs: dirs,
+        store: store,
+        source: StubPhotoSource(),
+      );
+      await controller.init();
+    });
+    _controllersByTempPath[tmp.path] = controller;
+
+    await tester.pumpWidget(WxBillsApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    expect(controller.readOnly, isTrue, reason: '坏 JSON 必须进入只读');
+    expect(
+      find.text('只读模式：本次修改不会保存'),
+      findsOneWidget,
+      reason: '只读警示条必须常驻，不能只靠 3 秒 toast',
+    );
+    expect(find.text('复制数据目录路径'), findsOneWidget);
+    expect(find.byType(BillsPage), findsOneWidget);
 
     await cleanup(tester, tmp);
   });

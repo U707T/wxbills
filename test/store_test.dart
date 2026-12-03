@@ -16,6 +16,14 @@ Future<(Directory, AppDirs, BillStore)> newStore() async {
   return (tmp, dirs, store);
 }
 
+/// 数据目录初始化失败：模拟磁盘满 / 配额 / 目录被安全软件拦成文件。
+class _BadDirs extends AppDirs {
+  _BadDirs(super.root);
+
+  @override
+  Future<void> ensure() async => throw const FileSystemException('disk full');
+}
+
 Bill bill({
   required String id,
   int? cents = 1000,
@@ -169,6 +177,58 @@ void main() {
         '{ broken json',
         reason: '只读模式必须保留原始损坏内容',
       );
+
+      await deleteTempDirectory(tmp);
+    });
+
+    test('数据目录建不出来时进入只读，save() 不覆盖已有账本', () async {
+      final tmp = await Directory.systemTemp.createTemp('wxbills_store_dirs');
+      final goodDirs = AppDirs(tmp);
+      await goodDirs.ensure();
+      // 已有账本：即使这次连数据目录都建不出来，它也绝不能被空账本覆盖
+      const raw = '{"v":2,"savedAt":1,"bills":[{"id":"keep","c":2450}]}';
+      await goodDirs.dataFile.writeAsString(raw);
+
+      final store = BillStore(_BadDirs(tmp));
+      // ensure() 抛异常也不能把异常继续抛给 init()（否则界面只弹一句提示就继续跑）
+      await store.load();
+
+      expect(store.loaded, isTrue, reason: '进入只读也算「加载流程已结束」，界面才能就绪');
+      expect(store.readOnly, isTrue, reason: '目录不可用 = 读不到账本，必须只读');
+      expect(store.loadWarning, contains('数据目录不可用'));
+      expect(store.count, 0, reason: '没读到盘，内存里只能是空账本');
+
+      store.put(bill(id: 'new'));
+      await store.save();
+      expect(
+        await goodDirs.dataFile.readAsString(),
+        raw,
+        reason: '未成功读盘就写盘 = 用空账本清库',
+      );
+
+      await deleteTempDirectory(tmp);
+    });
+
+    test('没 load() 过的 store 调 save() 不创建/覆盖 data.json', () async {
+      final tmp = await Directory.systemTemp.createTemp('wxbills_store_noload');
+      final dirs = AppDirs(tmp);
+      await dirs.ensure();
+      final store = BillStore(dirs);
+      store.put(bill(id: 'new'));
+
+      await store.save();
+      expect(
+        dirs.dataFile.existsSync(),
+        isFalse,
+        reason: '未成功读盘一次就绝不写盘（防止用内存里的半份账本建出空快照）',
+      );
+
+      // 已有文件同样不能被覆盖
+      const raw = '{"v":2,"bills":[{"id":"keep"}]}';
+      await dirs.dataFile.writeAsString(raw);
+      store.put(bill(id: 'newer'));
+      await store.save();
+      expect(await dirs.dataFile.readAsString(), raw);
 
       await deleteTempDirectory(tmp);
     });

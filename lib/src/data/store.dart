@@ -244,7 +244,6 @@ class BillStore {
   // ---------------------------------------------------------------- 载入 / 保存
 
   Future<void> load() async {
-    await dirs.ensure();
     // 先清空再读：load() 可能被调用多次（init 里总会读一次，测试里还会预读一次）。
     // 以前只是往 _folders 里 add，重复读盘会让同一个目录出现两次 ——
     // 表现是每次扫描把同一个相册列两遍（时间翻倍），而且「移除文件夹」删不干净。
@@ -254,6 +253,21 @@ class BillStore {
     _prefs = const UiPrefs();
     _loadWarning = '';
     _readOnly = false;
+    try {
+      await dirs.ensure();
+    } catch (e) {
+      // 数据目录本身建不出来（磁盘满 / 配额 / 权限被拦 / thumbs 被占成文件）：
+      // 这时下面也一定读不到账本，必须和「读失败」同等对待。
+      // 以前这里直接把异常抛给 init()——只弹一句提示就照常进主界面，
+      // 而 store 既没置只读也没 loaded，下一次 save() 就会用空账本覆盖 data.json。
+      _readOnly = true;
+      _loaded = true;
+      _loadWarning =
+          '数据目录不可用（$e）。已进入只读模式，本次不会写入磁盘；'
+          '请检查磁盘空间或目录权限后重启应用';
+      _revision++;
+      return;
+    }
     Map<String, dynamic>? json;
     try {
       json = await readJsonFile(
@@ -362,7 +376,9 @@ class BillStore {
 
   Future<void> save() {
     // 只读模式：读失败时内存里是空账本，写下去就是「静默清库」。
-    if (_readOnly) return Future<void>.value();
+    // 没成功走完一次 load()（数据目录建不出来、load 还没被调用）同样不允许写：
+    // 这是结构性的护栏，一次性覆盖「任何原因导致没读到盘却写盘」的整类路径。
+    if (!_loaded || _readOnly) return Future<void>.value();
     final next = (_saving ?? Future<void>.value()).then(
       (_) => _writeSnapshot(),
     );

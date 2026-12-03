@@ -238,6 +238,78 @@ class _BillsPageState extends State<BillsPage> {
     return '${d.inDays} 天前';
   }
 
+  // ---------------------------------------------------------------- 只读提示
+
+  /// 只读模式常驻警示条。
+  ///
+  /// 只读时 `store.save()` 是 no-op：改金额、改备注、删除、扫描收尾全都不会落盘。
+  /// 启动时那句 toast 3 秒就没了，之后用户会以为操作成功、重启才发现白干——
+  /// 所以这里必须常驻，并给出原因与数据目录路径（让用户自己去找现场）。
+  Widget _readOnlyBanner() {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final reason = c.readOnlyReason;
+    return Container(
+      width: double.infinity,
+      color: dark ? const Color(0xFF3A2E1C) : const Color(0xFFFFF4E0),
+      padding: const EdgeInsets.fromLTRB(14, 8, 10, 8),
+      child: ContentWidth(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.lock_outline, size: 18, color: Palette.amber),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    '只读模式：本次修改不会保存',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: Palette.amber,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: () async {
+                    await Clipboard.setData(
+                      ClipboardData(text: c.dirs.root.path),
+                    );
+                    c.showToast('数据目录路径已复制');
+                  },
+                  icon: const Icon(Icons.copy_all_outlined, size: 15),
+                  label: const Text(
+                    '复制数据目录路径',
+                    style: TextStyle(fontSize: 11.5),
+                  ),
+                  style: TextButton.styleFrom(
+                    foregroundColor: Palette.amber,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 30),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                ),
+              ],
+            ),
+            if (reason.isNotEmpty) ...[
+              const SizedBox(height: 2),
+              Text(
+                reason,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  height: 1.45,
+                  color: dark ? Palette.darkTextDim : Palette.textDim,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   // ---------------------------------------------------------------- 构建
 
   @override
@@ -255,6 +327,8 @@ class _BillsPageState extends State<BillsPage> {
           compact: narrow,
           actions: narrow ? _narrowHeaderActions() : _wideHeaderActions(),
         ),
+        // 只读模式常驻警示：不可关闭，保证任何时刻用户都知道「改也不会保存」
+        if (c.readOnly) _readOnlyBanner(),
         _toolbar(narrow: narrow),
         if (c.busy)
           BusyBar(
@@ -307,7 +381,12 @@ class _BillsPageState extends State<BillsPage> {
                           bill: b,
                           // 后台批量改写账本时不接受逐条编辑：
                           // 那会把用户刚改的金额/刚删的记录用旧快照覆盖回去。
-                          enabled: !c.busy,
+                          // 只读模式下 save() 是 no-op，编辑/删除一律置灰，
+                          // 避免「界面显示成功、重启后全部消失」的假成功。
+                          enabled: !c.busy && !c.readOnly,
+                          disabledHint: c.readOnly
+                              ? '只读模式：本次修改不会保存'
+                              : '正在扫描/同步，完成后再操作',
                           flashing: c.flashId == b.id,
                           compact: narrow,
                           controller: c,

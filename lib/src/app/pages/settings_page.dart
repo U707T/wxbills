@@ -640,6 +640,21 @@ class _SettingsPageState extends State<SettingsPage> {
           _kv('合计金额', '¥${Bill.formatCents(store.sumCents)}'),
           _kv('待核对', '${store.reviewCount} 条'),
           _kv('数据文件', store.dirs.dataFile.path),
+          // 只读时把「为什么只读」和现场备份摊开：启动时那句 toast 3 秒就没了，
+          // 用户得能在设置里找到原因与文件，才知道怎么恢复。
+          if (store.readOnly) ...[
+            _kv('只读模式', '是（本次修改不会保存）'),
+            _kv(
+              '只读原因',
+              store.loadWarning.isEmpty ? '未知原因' : store.loadWarning,
+            ),
+            _kv(
+              '现场备份',
+              c.brokenBackups.isEmpty
+                  ? '没有找到 data.json.broken-*'
+                  : c.brokenBackups.join('\n'),
+            ),
+          ],
           const SizedBox(height: 10),
           const Text(
             '识别算法：内置 25px 字形模板匹配（不联网、不上传图片）。'
