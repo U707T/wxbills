@@ -127,6 +127,22 @@ class Scanner {
       if (b.path.isNotEmpty) byPath[b.path] = b;
     }
 
+    // 2.5) 文件改名 / 移动：先把「路径消失的旧记录」和「本次新出现的路径」配对。
+    //
+    // 记录在本机的身份是 path 字符串，文件一改名就会被当成「旧文件消失 + 新文件出现」：
+    // 旧记录打墓碑、新记录重建，用户填过的手工金额/备注/「手动」标记会永久留在墓碑里，
+    // 墓碑再按删除优先同步到另一台设备 —— 属于不可恢复的用户数据损失。
+    // 这里在识别与收尾清理之前先按文件指纹把旧记录接回新路径（见 [_reassociate]）。
+    var reassociated = 0;
+    var claimed = 0;
+    final alias = <String, Bill>{};
+    if (!_cancelled) {
+      final re = await _reassociate(all, byPath, failedFolders);
+      reassociated = re.reassociated;
+      claimed = re.claimed;
+      alias.addAll(re.byNewPath);
+    }
+
     var done = 0;
     var updated = 0;
     var failed = 0;
@@ -139,7 +155,7 @@ class Scanner {
     for (final ref in all) {
       if (_cancelled) break;
       done++;
-      final prev = byPath[ref.path];
+      final prev = byPath[ref.path] ?? alias[ref.path];
       // 用户已经显式删除过这条记录：扫描不得推翻它。
       // 原文件还在磁盘上（删除只写墓碑），照旧重识别就会把它「复活」成正常记录。
       if (prev != null && prev.deleted) continue;
@@ -154,12 +170,20 @@ class Scanner {
           prev.fileModified == ref.modified;
 
       if (unchanged) {
+        // 文件元信息补写：老版本记录没有 size（升级前存的），顺手补齐，
+        // 否则以后改名/移动会永远配不上；path 不变但显示名变（SAF 里改名）也在这里同步。
+        // 不刷新 updatedAt：这些是本机文件属性，不是内容修改。
+        var cur = prev;
+        if (cur.name != ref.name || cur.size != ref.size) {
+          cur = cur.copyWith(name: ref.name, size: ref.size);
+          store.put(cur);
+        }
         // 缩略图缺失必须补一次：上次生成失败（大图 OOM / 系统缩略图被限流）时
         // 文件没改过，只按修改时间判断会让这条记录永远没有图。
-        if (prev.thumb.isEmpty) {
-          final thumb = await _ensureThumb(ref, prev.id);
-          if (thumb.isNotEmpty && _stillOwned(prev)) {
-            store.put(prev.copyWith(
+        if (cur.thumb.isEmpty) {
+          final thumb = await _ensureThumb(ref, cur.id);
+          if (thumb.isNotEmpty && _stillOwned(cur)) {
+            store.put(cur.copyWith(
               thumb: thumb,
               updatedAt: DateTime.now().millisecondsSinceEpoch,
             ));
@@ -210,6 +234,7 @@ class Scanner {
           updatedAt: now,
           folder: ref.folderId,
           thumb: outcome.thumb,
+          size: ref.size,
         );
         store.put(bill);
         byPath[ref.path] = bill;
@@ -222,6 +247,7 @@ class Scanner {
         final next = prev.copyWith(
           name: ref.name,
           fileModified: ref.modified,
+          size: ref.size,
           deleted: false,
           thumb: needsThumb ? outcome.thumb : prev.thumb,
           // 只有缩略图是新补的才算「改动」，否则不动 updatedAt，
@@ -241,6 +267,7 @@ class Scanner {
           store.put(prev.copyWith(
             name: ref.name,
             fileModified: ref.modified,
+            size: ref.size,
             deleted: false,
             thumb: outcome.thumb.isEmpty ? prev.thumb : outcome.thumb,
           ));
@@ -253,6 +280,7 @@ class Scanner {
           amountCents: outcome.cents,
           confidence: outcome.confidence,
           fileModified: ref.modified,
+          size: ref.size,
           deleted: false,
           thumb: outcome.thumb.isEmpty ? prev.thumb : outcome.thumb,
         );
@@ -306,6 +334,8 @@ class Scanner {
     await store.pruneMedia();
 
     final parts = <String>['共 ${all.length} 张，更新 $updated 张'];
+    if (reassociated > 0) parts.add('$reassociated 条记录按新路径重新关联');
+    if (claimed > 0) parts.add('$claimed 条其他设备的记录认领了新图片');
     if (failed > 0) parts.add('$failed 张未识别');
     if (loadFailed > 0) {
       parts.add(
@@ -333,6 +363,182 @@ class Scanner {
     );
     onProgress?.call(result);
     return result;
+  }
+
+  /// 「同一个文件换了路径」再关联 + 跨设备同一张图的认领。
+  ///
+  /// 返回 新路径 → 记录 的映射，扫描主循环据此跳过重建；写回时**不刷新 updatedAt**
+  /// （path/folder/size 是本机文件属性，不是内容修改），所以不会借 LWW 把另一台
+  /// 设备上更新的金额/备注冲掉，也不会产生新的墓碑。
+  Future<_ReassociateResult> _reassociate(
+    List<PhotoRef> all,
+    Map<String, Bill> byPath,
+    Set<String> failedFolders,
+  ) async {
+    final alive = all.map((r) => r.path).toSet();
+    // 本次列目录里「本机还没有记录」的路径 = 疑似新出现的图片（可能刚改名/刚移动过来）。
+    final fresh = all.where((r) => byPath[r.path] == null).toList();
+    if (fresh.isEmpty) return const _ReassociateResult();
+
+    // 旧的「路径消失」候选。三个前提缺一不可，否则「不在列表里」不代表文件换了路径：
+    //  1. 记录属于本机某个目录（别的设备同步来的路径本来就不在本机）；
+    //  2. 该目录本轮列目录成功（列失败时列表是残缺的）；
+    //  3. 目录当前可访问（U 盘拔了 / 授权被撤）。
+    final missing = <Bill>[];
+    final dirCache = <String, bool>{};
+    for (final b in store.allIncludingDeleted) {
+      if (b.deleted || b.path.isEmpty) continue;
+      if (alive.contains(b.path)) continue;
+      final folder = store.folderOf(b);
+      if (folder == null) continue;
+      if (failedFolders.contains(folder.id)) continue;
+      var dirOk = dirCache[folder.path];
+      if (dirOk == null) {
+        dirOk = await source.folderExists(folder.path);
+        dirCache[folder.path] = dirOk;
+      }
+      if (!dirOk) continue;
+      missing.add(b);
+    }
+    var reassociated = 0;
+    final byNewPath = <String, Bill>{};
+    for (final (old, ref) in _matchMovedFiles(missing, fresh)) {
+      final next = old.copyWith(
+        path: ref.path,
+        folder: ref.folderId.isEmpty ? old.folder : ref.folderId,
+        name: ref.name,
+        fileModified: ref.modified,
+        size: ref.size,
+        deleted: false,
+      );
+      store.put(next);
+      byNewPath[ref.path] = next;
+      reassociated++;
+    }
+
+    // 跨设备同图认领：另一台设备同步来的记录在本机没有 path（path 是设备私有字段）。
+    // 典型触发：手机相册自动备份到 PC 的相机胶卷目录，PC 端又把这个目录导入——
+    // 两边各自扫描会各建一条 id 不同的记录，同步按 id 求并集，列表出现两条一模一样的
+    // 收款单、合计翻倍。这里把「本机新出现的图」与「path 为空、文件名与字节数完全一致」
+    // 的远端记录配对，直接把 path 补上（等价于认领），保留同步来的金额/备注。
+    var claimed = 0;
+    final remoteOnly = <Bill>[
+      for (final b in store.allIncludingDeleted)
+        if (!b.deleted && b.path.isEmpty && b.size > 0 && b.name.isNotEmpty) b,
+    ];
+    if (remoteOnly.isNotEmpty) {
+      final rest = fresh.where((r) => !byNewPath.containsKey(r.path)).toList();
+      final byKeyOld = <String, List<Bill>>{};
+      for (final b in remoteOnly) {
+        byKeyOld
+            .putIfAbsent('${b.name.toLowerCase()}\u0000${b.size}', () => [])
+            .add(b);
+      }
+      final byKeyNew = <String, List<PhotoRef>>{};
+      for (final r in rest) {
+        if (r.size <= 0) continue;
+        byKeyNew
+            .putIfAbsent('${r.name.toLowerCase()}\u0000${r.size}', () => [])
+            .add(r);
+      }
+      for (final entry in byKeyOld.entries) {
+        final news = byKeyNew[entry.key];
+        if (entry.value.length != 1 || news == null || news.length != 1) {
+          continue;
+        }
+        final old = entry.value.single;
+        final ref = news.single;
+        final next = old.copyWith(
+          path: ref.path,
+          folder: ref.folderId.isEmpty ? old.folder : ref.folderId,
+          name: ref.name,
+          fileModified: ref.modified,
+          size: ref.size,
+        );
+        store.put(next);
+        byNewPath[ref.path] = next;
+        claimed++;
+      }
+    }
+
+    return _ReassociateResult(
+      reassociated: reassociated,
+      claimed: claimed,
+      byNewPath: byNewPath,
+    );
+  }
+
+  /// 把「路径消失的旧记录」与「本次新出现的路径」按文件指纹做一对一配对。
+  ///
+  /// 按代价从严格到宽松三层：
+  ///  1. 文件名 + 修改时间 + 字节数（同一张图被移到了别的目录）；
+  ///  2. 扩展名 + 修改时间 + 字节数（只改名、没改扩展名：name 变了，第 1 层配不上）；
+  ///  3. 文件名 + 修改时间（某一边拿不到字节数时；大小未知不等于「不一样」）。
+  ///
+  /// 每层都要求同指纹在两边**各只有一条**。宁可漏配（退化成以前的重建 + 墓碑，
+  /// 至少不会错账），也不能把两张不同的图认成同一张——那会把金额/备注写到别的收款单上。
+  List<(Bill, PhotoRef)> _matchMovedFiles(
+    List<Bill> missing,
+    List<PhotoRef> fresh,
+  ) {
+    if (missing.isEmpty || fresh.isEmpty) return const [];
+    final matches = <(Bill, PhotoRef)>[];
+    final matchedIds = <String>{};
+    final matchedPaths = <String>{};
+
+    void match(
+      List<Bill> olds,
+      List<PhotoRef> news,
+      String Function(int modified, int size, String name) key,
+    ) {
+      final byKeyOld = <String, List<Bill>>{};
+      for (final b in olds) {
+        if (matchedIds.contains(b.id)) continue;
+        byKeyOld
+            .putIfAbsent(key(b.fileModified, b.size, b.name), () => [])
+            .add(b);
+      }
+      final byKeyNew = <String, List<PhotoRef>>{};
+      for (final r in news) {
+        if (matchedPaths.contains(r.path)) continue;
+        byKeyNew.putIfAbsent(key(r.modified, r.size, r.name), () => []).add(r);
+      }
+      for (final entry in byKeyOld.entries) {
+        final newOnes = byKeyNew[entry.key];
+        if (entry.value.length != 1 || newOnes == null || newOnes.length != 1) {
+          continue;
+        }
+        matchedIds.add(entry.value.single.id);
+        matchedPaths.add(newOnes.single.path);
+        matches.add((entry.value.single, newOnes.single));
+      }
+    }
+
+    // 指纹一：文件名 + 修改时间 + 字节数。
+    match(
+      missing,
+      fresh,
+      (modified, size, name) =>
+          '${name.toLowerCase()}\u0000$modified\u0000$size',
+    );
+    // 指纹二：扩展名 + 修改时间 + 字节数（改名）。要求时间和大小都已知（> 0），
+    // 避开 SAF 拿不到时间时的 0/0 误配。
+    match(
+      missing.where((b) => b.fileModified > 0 && b.size > 0).toList(),
+      fresh.where((r) => r.modified > 0 && r.size > 0).toList(),
+      (modified, size, name) {
+        final dot = name.lastIndexOf('.');
+        final ext = dot >= 0 ? name.substring(dot).toLowerCase() : '';
+        return '$ext\u0000$modified\u0000$size';
+      },
+    );
+    // 指纹三：文件名 + 修改时间（拿不到字节数时）。
+    match(
+      missing.where((b) => b.size <= 0 && b.fileModified > 0).toList(),
+      fresh.where((r) => r.size <= 0 && r.modified > 0).toList(),
+      (modified, size, name) => '${name.toLowerCase()}\u0000$modified',
+    );
+    return matches;
   }
 
   /// 这条记录还是不是扫描开始时看到的那一份。
@@ -403,4 +609,22 @@ class _Outcome {
 
   /// 图片根本没读出来（不是「读出来了但没认金额」）。
   final bool loadFailed;
+}
+
+/// [Scanner._reassociate] 的结果：重新关联/认领了多少条，以及 新路径 → 记录。
+class _ReassociateResult {
+  const _ReassociateResult({
+    this.reassociated = 0,
+    this.claimed = 0,
+    this.byNewPath = const <String, Bill>{},
+  });
+
+  /// 同一个文件换路径后接回旧记录的数量。
+  final int reassociated;
+
+  /// 认领了其他设备同步来的记录的数量（避免跨设备同图重复）。
+  final int claimed;
+
+  /// 新路径 → 应直接当作已有记录处理的 Bill。
+  final Map<String, Bill> byNewPath;
 }

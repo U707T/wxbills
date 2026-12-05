@@ -32,6 +32,7 @@ class Bill {
     this.deleted = false,
     this.thumb = '',
     this.photo = '',
+    this.size = 0,
   });
 
   final String id;
@@ -72,6 +73,13 @@ class Bill {
   /// 名字由 id + 原扩展名决定，两台设备算出来是同一个，所以不需要额外协调。
   final String photo;
 
+  /// 原图字节数（本机文件属性）。
+  ///
+  /// 唯一的用途是「同一个文件换了路径」的识别：改名/移动后文件时间与字节数不变，
+  /// 靠 `(name, fileModified, size)` 把旧记录重新关联到新路径（见 `Scanner.scanAll`）。
+  /// 它也和 path/folder 一样是**本机文件属性**，不参与 LWW 合并与决胜。
+  final int size;
+
   bool get hasAmount => amountCents != null;
 
   /// 金额的展示文本，如 `24.5` / `24.50`（保留两位小数但去掉多余的 0）。
@@ -98,6 +106,7 @@ class Bill {
     bool? deleted,
     String? thumb,
     String? photo,
+    int? size,
   }) {
     return Bill(
       id: id,
@@ -116,6 +125,7 @@ class Bill {
       deleted: deleted ?? this.deleted,
       thumb: thumb ?? this.thumb,
       photo: photo ?? this.photo,
+      size: size ?? this.size,
     );
   }
 
@@ -135,6 +145,7 @@ class Bill {
     'd': deleted ? 1 : 0,
     't': thumb,
     'ph': photo,
+    'sz': size,
   };
 
   /// 只接受 `<id>.<ext>` / `<id>.jpg` 这种纯文件名的形态。
@@ -170,6 +181,7 @@ class Bill {
       deleted: (j['d'] as num?)?.toInt() == 1,
       thumb: _fileNameOrEmpty(j['t']),
       photo: _fileNameOrEmpty(j['ph']),
+      size: (j['sz'] as num?)?.toInt() ?? 0,
     );
   }
 

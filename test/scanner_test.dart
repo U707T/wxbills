@@ -323,4 +323,188 @@ void main() {
     await deleteTempDirectory(root);
     await deleteTempDirectory(dirs.root);
   });
+
+  // ---------------------------------------------------------------- 改名 / 移动
+
+  test('图片改名：按文件指纹把旧记录接回新路径，手工金额/备注不丢、不打墓碑', () async {
+    final (root, dirs, store) = await setup();
+    final album = Directory('${root.path}/album')..createSync();
+    writeImage(album, 'a.png', modified: DateTime(2026, 1, 2, 3, 4, 5));
+
+    final source = FakePhotoSource(album);
+    final scanner = Scanner(store: store, source: source, dirs: dirs);
+    store.addFolder(album.path, 'album');
+    await scanner.scanAll();
+    final id = store.bills.single.id;
+
+    store.setAmount(id, 2450, note: '张三 已付');
+    await store.save();
+    final updatedAt = store.byId(id)!.updatedAt;
+
+    // 改名（资源管理器 F2 / 相册改名：mtime 与字节数都不变）
+    File('${album.path}/a.png').renameSync('${album.path}/改名后.png');
+
+    final r = await scanner.scanAll();
+
+    expect(store.count, 1, reason: '改名后仍应是同一条记录，不能变成「墓碑 + 新建」');
+    final b = store.byId(id);
+    expect(b, isNotNull, reason: 'id 是跨设备主键，不能换');
+    expect(b!.path, endsWith('改名后.png'));
+    expect(b.name, '改名后.png');
+    expect(b.deleted, isFalse, reason: '旧记录一旦成墓碑，会按删除优先同步删掉另一台设备的同一条');
+    expect(b.amountCents, 2450, reason: '手工金额不能丢');
+    expect(b.note, '张三 已付', reason: '手写备注不能丢（不可恢复的用户数据）');
+    expect(b.manual, isTrue);
+    expect(
+      b.updatedAt,
+      updatedAt,
+      reason: 'path 是设备私有字段，改它不该刷新 LWW 时间（否则会压过另一台设备的修改）',
+    );
+    expect(store.allIncludingDeleted.where((x) => x.deleted), isEmpty);
+    expect(r.message, contains('重新关联'));
+
+    await deleteTempDirectory(root);
+    await deleteTempDirectory(dirs.root);
+  });
+
+  test('图片移动到子目录：同一条记录跟着走', () async {
+    final (root, dirs, store) = await setup();
+    final album = Directory('${root.path}/album')..createSync();
+    writeImage(album, 'a.png', modified: DateTime(2026, 1, 2, 3, 4, 5));
+
+    final source = FakePhotoSource(album);
+    final scanner = Scanner(store: store, source: source, dirs: dirs);
+    store.addFolder(album.path, 'album');
+    await scanner.scanAll();
+    final id = store.bills.single.id;
+    store.setAmount(id, 8800, note: '移到相册子目录');
+    await store.save();
+
+    final sub = Directory('${album.path}/sub')..createSync();
+    File('${album.path}/a.png').renameSync('${sub.path}/a.png');
+
+    await scanner.scanAll();
+
+    expect(store.count, 1);
+    final b = store.byId(id)!;
+    expect(b.path.replaceAll('\\', '/'), endsWith('sub/a.png'));
+    expect(b.amountCents, 8800);
+    expect(b.note, '移到相册子目录');
+    expect(store.allIncludingDeleted.where((x) => x.deleted), isEmpty);
+
+    await deleteTempDirectory(root);
+    await deleteTempDirectory(dirs.root);
+  });
+
+  test('换了一张同名图但指纹对不上：不会误关联，仍按删除 + 新建处理', () async {
+    final (root, dirs, store) = await setup();
+    final album = Directory('${root.path}/album')..createSync();
+    writeImage(album, 'a.png', modified: DateTime(2026, 1, 2, 3, 4, 5));
+
+    final source = FakePhotoSource(album);
+    final scanner = Scanner(store: store, source: source, dirs: dirs);
+    store.addFolder(album.path, 'album');
+    await scanner.scanAll();
+    final oldId = store.bills.single.id;
+    store.setAmount(oldId, 2450, note: '旧图的备注');
+    await store.save();
+
+    // 旧图被删掉，同一个目录里出现另一张图：即使大小/时间被改成一样，文件名也不同——
+    // 不是同一个文件，不能把手工金额接过去。
+    File('${album.path}/a.png').deleteSync();
+    final replaced = File('${album.path}/b.png')
+      ..writeAsBytesSync(List<int>.filled(2000, 7));
+    replaced.setLastModifiedSync(DateTime(2026, 2, 3, 4, 5, 6));
+
+    await scanner.scanAll();
+
+    expect(store.count, 1, reason: '旧记录墓碑 + 新记录');
+    expect(store.allIncludingDeleted.length, 2);
+    expect(store.byId(oldId)!.deleted, isTrue, reason: '确实是另一个文件，旧记录应留墓碑');
+    final fresh = store.bills.single;
+    expect(fresh.id, isNot(oldId));
+    expect(fresh.amountCents, isNull, reason: '新图不能被接上旧图的金额');
+
+    await deleteTempDirectory(root);
+    await deleteTempDirectory(dirs.root);
+  });
+
+  // ---------------------------------------------------------------- 跨设备同图
+
+  test('跨设备同一张图：本机扫描认领远端记录，不新建重复记录', () async {
+    final (root, dirs, store) = await setup();
+    final album = Directory('${root.path}/album')..createSync();
+    final shot = File('${album.path}/shot.png');
+    shot.writeAsBytesSync(List<int>.filled(1200, 3));
+    shot.setLastModifiedSync(DateTime(2026, 3, 4, 5, 6, 7));
+
+    final source = FakePhotoSource(album);
+    final scanner = Scanner(store: store, source: source, dirs: dirs);
+    store.addFolder(album.path, 'album');
+
+    // 另一台设备同步来的记录：本机还没有 path，文件名与字节数跟这张图一样
+    store.put(
+      const Bill(
+        id: 'remote-1',
+        name: 'shot.png',
+        path: '',
+        amountCents: 6650,
+        confidence: 0.95,
+        manual: false,
+        fileModified: 1,
+        importedAt: 1,
+        updatedAt: 1,
+        size: 1200,
+      ),
+    );
+    await store.save();
+
+    final r = await scanner.scanAll();
+
+    expect(store.count, 1, reason: '不能建第二条重复记录（否则列表两条、合计翻倍）');
+    expect(store.allIncludingDeleted.length, 1);
+    final got = store.byId('remote-1')!;
+    expect(got.path, endsWith('shot.png'), reason: '应把本机路径补到远端记录上');
+    expect(got.amountCents, 6650, reason: '认领要保留另一台设备已经识别/确认的金额');
+    expect(got.deleted, isFalse);
+    expect(r.message, contains('认领'));
+
+    await deleteTempDirectory(root);
+    await deleteTempDirectory(dirs.root);
+  });
+
+  test('文件名相同但字节数不同：不认领，按新图建记录', () async {
+    final (root, dirs, store) = await setup();
+    final album = Directory('${root.path}/album')..createSync();
+    final shot = File('${album.path}/shot.png');
+    shot.writeAsBytesSync(List<int>.filled(1200, 3));
+    shot.setLastModifiedSync(DateTime(2026, 3, 4, 5, 6, 7));
+
+    final source = FakePhotoSource(album);
+    final scanner = Scanner(store: store, source: source, dirs: dirs);
+    store.addFolder(album.path, 'album');
+    store.put(
+      const Bill(
+        id: 'remote-1',
+        name: 'shot.png',
+        path: '',
+        amountCents: 6650,
+        confidence: 0.95,
+        manual: false,
+        fileModified: 1,
+        importedAt: 1,
+        updatedAt: 1,
+        size: 999,
+      ),
+    );
+    await store.save();
+
+    await scanner.scanAll();
+
+    expect(store.count, 2, reason: '字节数不同就是另一张图，不能认领');
+    expect(store.byId('remote-1')!.path, isEmpty);
+
+    await deleteTempDirectory(root);
+    await deleteTempDirectory(dirs.root);
+  });
 }

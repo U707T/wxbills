@@ -164,6 +164,8 @@ class SyncEngine {
           final winner = mergeBill(l, r);
           // path / folder 是本机定位，属于「设备私有」字段：
           // 远端记录里的路径在这台设备上没有意义，一律保留本机值。
+          // size 同理（本机文件的字节数）：本地有记录时以本地为准，只在本机没有记录时
+          // 才沿用远端值（认领跨设备同图时要用它比对）。
           // photo 是跨设备共享的（`<id>.<ext>`，谁先传都算数），
           // 只要任一端有名字就留着，别因为这条记录"旧"而把原图弄丢。
           final photo = winner.photo.isNotEmpty
@@ -172,6 +174,7 @@ class SyncEngine {
           merged[id] = winner.copyWith(
             path: l.path,
             folder: l.folder,
+            size: l.size > 0 ? l.size : winner.size,
             photo: photo,
           );
         }
@@ -772,6 +775,7 @@ class SyncEngine {
 
   List<int> _encodeSnapshot(List<Bill> bills) {
     // 设备私有的 path / folder 不上传：既不能跨设备定位，也会暴露本机目录与 SAF URI。
+    // size 要上传：另一台设备认领「同一张图」时靠（文件名 + 字节数）比对（见 Scanner）。
     final json = {
       'v': 2,
       'savedAt': DateTime.now().millisecondsSinceEpoch,

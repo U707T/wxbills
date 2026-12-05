@@ -36,6 +36,7 @@ Bill makeBill({
   String note = '',
   required int updatedAt,
   String thumb = '',
+  int size = 0,
 }) => Bill(
   id: id,
   name: name,
@@ -49,6 +50,7 @@ Bill makeBill({
   note: note,
   deleted: deleted,
   thumb: thumb,
+  size: size,
 );
 
 void main() {
@@ -107,6 +109,29 @@ void main() {
     expect(got, isNotNull);
     expect(got!.amountCents, 2450);
     expect(got.path, isEmpty, reason: '另一台设备的路径不是本机定位，不能直接复用');
+
+    await deleteTempDirectory(dirsA.root);
+    await deleteTempDirectory(dirsB.root);
+  });
+
+  test('记录字节数随快照同步（另一台设备认领同一张图时要用它比对）', () async {
+    final (dirsA, a) = await newDevice('a');
+    a.setSync(cfgFor(server));
+    a.put(makeBill(id: 'b1', cents: 2450, updatedAt: 1000, size: 4321));
+    await a.save();
+    expect((await SyncEngine(a).run()).ok, isTrue);
+
+    final (dirsB, b) = await newDevice('b');
+    b.setSync(cfgFor(server));
+    expect((await SyncEngine(b).run()).ok, isTrue);
+
+    final got = b.byId('b1')!;
+    expect(
+      got.size,
+      4321,
+      reason: '远端记录要带着字节数，B 端才能判断「同名图是不是同一张」',
+    );
+    expect(got.path, isEmpty, reason: 'path 仍是设备私有字段');
 
     await deleteTempDirectory(dirsA.root);
     await deleteTempDirectory(dirsB.root);
