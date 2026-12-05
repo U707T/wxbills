@@ -352,13 +352,16 @@ class _BillsPageState extends State<BillsPage> {
                               : '相册里没有新的图片。',
                   action: c.store.folders.isEmpty
                       ? FilledButton.icon(
-                          onPressed: c.addFolder,
+                          // 只读模式：任何会写盘的操作都置灰，别给用户「点了就行」的假象
+                          onPressed: c.readOnly ? null : c.addFolder,
                           icon: const Icon(Icons.folder_open, size: 18),
                           label: const Text('导入文件夹'),
                         )
                       : c.totalCount == 0 && c.query.trim().isEmpty
                           ? FilledButton.icon(
-                              onPressed: () => c.scan(force: false),
+                              onPressed: c.readOnly
+                                  ? null
+                                  : () => c.scan(force: false),
                               icon: const Icon(Icons.document_scanner_outlined, size: 18),
                               label: const Text('扫描识别'),
                             )
@@ -413,7 +416,7 @@ class _BillsPageState extends State<BillsPage> {
       HeaderIconButton(
         icon: Icons.restart_alt,
         tooltip: '重新识别全部（含之前没识别出来的）',
-        onPressed: () => c.scan(force: true),
+        onPressed: c.readOnly ? null : () => c.scan(force: true),
       ),
       _syncButton(),
       // 贴边隐藏开着时才出现：Windows 的 Aero Snap 会把"拖到顶边"变成
@@ -447,11 +450,13 @@ class _BillsPageState extends State<BillsPage> {
       HeaderMenuButton(
         compact: true,
         entries: [
-          HeaderMenuEntry(
-            icon: Icons.restart_alt,
-            label: '重新识别全部',
-            onSelected: () => c.scan(force: true),
-          ),
+          // 只读模式下会写盘的低频入口直接不提供（避免「点了没反应」）
+          if (!c.readOnly)
+            HeaderMenuEntry(
+              icon: Icons.restart_alt,
+              label: '重新识别全部',
+              onSelected: () => c.scan(force: true),
+            ),
           if (WindowShell.isSupported && c.windowPrefs.edgeHide)
             HeaderMenuEntry(
               icon: Icons.vertical_align_top,
@@ -467,11 +472,13 @@ class _BillsPageState extends State<BillsPage> {
   Widget _syncButton({bool compact = false}) {
     return HeaderIconButton(
       icon: c.syncFailed ? Icons.cloud_off_rounded : Icons.sync_rounded,
-      tooltip: c.syncFailed
-          ? '上次同步失败：${c.store.sync.lastSyncMessage}\n点一下重试'
-          : '立即同步（WebDAV）',
+      tooltip: c.readOnly
+          ? '只读模式：先按提示处理数据目录/数据文件后再操作'
+          : c.syncFailed
+              ? '上次同步失败：${c.store.sync.lastSyncMessage}\n点一下重试'
+              : '立即同步（WebDAV）',
       compact: compact,
-      onPressed: () => c.runSync(),
+      onPressed: c.readOnly ? null : () => c.runSync(),
     );
   }
 
@@ -618,6 +625,7 @@ class _BillsPageState extends State<BillsPage> {
               child: ActionButton(
                 icon: Icons.folder_open,
                 label: narrow ? '导入' : '导入相册',
+                enabled: !c.readOnly,
                 onPressed: c.addFolder,
               ),
             ),
@@ -632,8 +640,8 @@ class _BillsPageState extends State<BillsPage> {
                     : (c.scanning ? '停止扫描' : '扫描识别'),
                 primary: true,
                 // 扫描中同一个按钮变成「停止」；同步 / 刷新日期在跑时只变灰，
-                // 别让它跟着转圈（用户会以为是扫描在跑）。
-                enabled: c.scanning || !c.busy,
+                // 别让它跟着转圈（用户会以为是扫描在跑）。只读模式下不可点。
+                enabled: c.scanning || (!c.busy && !c.readOnly),
                 onPressed: c.scanning ? c.cancelBusy : () => c.scan(force: false),
               ),
             ),
@@ -644,6 +652,7 @@ class _BillsPageState extends State<BillsPage> {
                     ? Icons.schedule_rounded
                     : Icons.cloud_sync_outlined,
                 label: canRefresh ? (narrow ? '刷新' : '刷新日期') : '同步',
+                enabled: !c.readOnly,
                 onPressed: canRefresh
                     ? () => _confirmRefresh(visible.isEmpty ? c.allBills : visible)
                     : () => c.runSync(),

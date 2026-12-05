@@ -192,7 +192,9 @@ class HeaderIconButton extends StatelessWidget {
   });
 
   final IconData icon;
-  final VoidCallback onPressed;
+
+  /// 为 null 时按钮置灰（只读模式等：按了也不该有反应）。
+  final VoidCallback? onPressed;
   final String? tooltip;
 
   /// 窄模式：34×34（默认 40×40），一行才排得下三个图标 + 标题。

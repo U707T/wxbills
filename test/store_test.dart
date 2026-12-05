@@ -209,6 +209,28 @@ void main() {
       await deleteTempDirectory(tmp);
     });
 
+    test('数据目录不存在时 load() 会自行创建（不再依赖 AppDirs.resolve 提前 mkdir）', () async {
+      // 以前 AppDirs.resolve() 在 runApp() 之前就 await dir.create()：磁盘满 / 配额 /
+      // 目录被拦成文件时异常发生在首帧之前，窗口只剩白屏。现在只解析路径，
+      // 创建目录与失败处理都收敛到 store.load() 一处。
+      final tmp = await Directory.systemTemp.createTemp('wxbills_store_new_dir');
+      final missing = Directory('${tmp.path}/not/created/yet');
+      final dirs = AppDirs(missing);
+      expect(missing.existsSync(), isFalse);
+
+      final store = BillStore(dirs);
+      await store.load();
+      expect(store.loaded, isTrue);
+      expect(store.readOnly, isFalse, reason: '全新安装：目录由 load 建出来即可');
+      expect(dirs.thumbDir.existsSync(), isTrue);
+
+      store.put(bill(id: 'a'));
+      await store.save();
+      expect(dirs.dataFile.existsSync(), isTrue);
+
+      await deleteTempDirectory(tmp);
+    });
+
     test('没 load() 过的 store 调 save() 不创建/覆盖 data.json', () async {
       final tmp = await Directory.systemTemp.createTemp('wxbills_store_noload');
       final dirs = AppDirs(tmp);

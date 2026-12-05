@@ -89,6 +89,18 @@ class AppController extends ChangeNotifier {
   /// 只读原因（数据目录不可用 / 文件损坏 / 读取失败），正常为空串。
   String get readOnlyReason => store.loadWarning;
 
+  /// 只读模式下统一拦掉会写盘的任务入口，并说明原因。
+  ///
+  /// 只读时 `store.save()` 是 no-op、`prune*` 也拒绝执行，但扫描/导入/同步/刷新日期
+  /// 仍会产生**文件级**副作用（写新缩略图、按空账本删掉 `thumbs/`+`media/` 里还在用的
+  /// 文件、改相册的 MediaStore 记录）。这些必须从入口拦住，否则横幅上的「只读」承诺
+  /// 不成立，用户还会看到「已保存」「已刷新」这类假成功。
+  bool _blockedByReadOnly({bool silent = false}) {
+    if (!store.readOnly) return false;
+    if (!silent) showToast('只读模式：先按提示处理数据目录/数据文件后再操作');
+    return true;
+  }
+
   String _toast = '';
   int _toastSeq = 0;
   String get toast => _toast;
@@ -436,6 +448,7 @@ class AppController extends ChangeNotifier {
   // ---------------------------------------------------------------- 目录
 
   Future<void> addFolder() async {
+    if (_blockedByReadOnly()) return;
     try {
       final picked = await source.pickFolder();
       if (picked == null) return;
@@ -465,6 +478,7 @@ class AppController extends ChangeNotifier {
   /// [force] 忽略文件修改时间，全部重新识别；[silent] 表示非用户主动触发
   /// （目前只有设置里打开的「启动时自动扫描」会用），此时不弹结果提示。
   Future<void> scan({bool force = false, bool silent = false}) async {
+    if (_blockedByReadOnly(silent: silent)) return;
     if (_busy) {
       if (!silent) showToast('正在忙，稍后再试');
       return;
@@ -521,6 +535,7 @@ class AppController extends ChangeNotifier {
   // ---------------------------------------------------------------- 刷新日期
 
   Future<void> refreshDates(List<Bill> list) async {
+    if (_blockedByReadOnly()) return;
     if (!source.supportsRefreshDate) {
       showToast('当前平台不支持刷新图片日期（该功能仅 Android 有效）');
       return;
@@ -636,6 +651,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> runSync({bool silent = false}) async {
+    if (_blockedByReadOnly(silent: silent)) return;
     if (_busy) {
       // 扫描/刷新在跑：记下来，等它结束补跑，别把「自动同步」悄悄丢掉
       _syncQueued = true;

@@ -76,22 +76,26 @@ class _SettingsPageState extends State<SettingsPage> {
   void _saveQuietlyOnExit() {
     // 没改过就什么都不写：打开看一眼不该产生任何副作用。
     if (!_dirty) return;
+    // 只读模式的落盘一定是 no-op：别让设置页退出时留下「已保存」的假象。
+    if (c.readOnly) return;
     try {
-      final next = SyncConfig(
-        url: _url.text.trim(),
-        username: _user.text.trim(),
-        password: _pass.text,
-        allowInsecureTls: _insecure,
-        autoSync: _auto,
-        lastSyncAt: c.store.sync.lastSyncAt,
-        lastSyncMessage: c.store.sync.lastSyncMessage,
-        lastSyncOk: c.store.sync.lastSyncOk,
-      );
-      c.saveSyncSilently(next);
+      c.saveSyncSilently(_formConfig());
     } catch (_) {
       // 退出路径上不要因为保存失败把页面弄崩
     }
   }
+
+  /// 当前表单值 → 同步配置（保留上次同步结果字段）。
+  SyncConfig _formConfig() => SyncConfig(
+    url: _url.text.trim(),
+    username: _user.text.trim(),
+    password: _pass.text,
+    allowInsecureTls: _insecure,
+    autoSync: _auto,
+    lastSyncAt: c.store.sync.lastSyncAt,
+    lastSyncMessage: c.store.sync.lastSyncMessage,
+    lastSyncOk: c.store.sync.lastSyncOk,
+  );
 
   void _onChanged() {
     if (mounted) setState(() {});
@@ -104,22 +108,24 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   void _save({bool quiet = false}) {
-    c.updateSync(SyncConfig(
-      url: _url.text.trim(),
-      username: _user.text.trim(),
-      password: _pass.text,
-      allowInsecureTls: _insecure,
-      autoSync: _auto,
-      lastSyncAt: c.store.sync.lastSyncAt,
-      lastSyncMessage: c.store.sync.lastSyncMessage,
-      lastSyncOk: c.store.sync.lastSyncOk,
-    ));
+    // 只读模式：store.save() 是 no-op，这里必须明说，不能弹「已保存」。
+    if (c.readOnly) {
+      if (!quiet) c.showToast('只读模式：先按提示处理数据目录/数据文件后再操作');
+      return;
+    }
+    c.updateSync(_formConfig());
     _dirty = false;
     if (!quiet) c.showToast('已保存');
   }
 
   Future<void> _test() async {
-    _save(quiet: true);
+    if (c.readOnly) {
+      // 只读模式也允许「测试连接」：它只读服务器、不写本地数据。
+      // 但不落盘，只把表单值放进内存供 WebDavClient 使用。
+      c.store.setSync(_formConfig());
+    } else {
+      _save(quiet: true);
+    }
     setState(() {
       _testing = true;
       _testResult = '';
@@ -343,6 +349,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: ActionButton(
                   icon: Icons.save_outlined,
                   label: '保存',
+                  enabled: !c.readOnly,
                   onPressed: _save,
                 ),
               ),
@@ -362,6 +369,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   label: '立即同步',
                   primary: true,
                   busy: c.busy,
+                  enabled: !c.readOnly,
                   onPressed: () async {
                     _save(quiet: true);
                     await c.runSync();
@@ -370,6 +378,18 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
             ],
           ),
+          if (c.readOnly) ...[
+            const SizedBox(height: 8),
+            Text(
+              '只读模式：本次运行不会写盘，保存 / 立即同步已停用（原因见「关于」）。'
+              '「测试连接」不受影响，只验证地址是否可用。',
+              style: const TextStyle(
+                fontSize: 11.5,
+                height: 1.5,
+                color: Palette.amber,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -389,12 +409,21 @@ class _SettingsPageState extends State<SettingsPage> {
                   style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
               const Spacer(),
               TextButton.icon(
-                onPressed: c.addFolder,
+                // 只读模式：导入目录会立刻触发扫描写缩略图，必须停用
+                onPressed: c.readOnly ? null : c.addFolder,
                 icon: const Icon(Icons.add, size: 16),
                 label: const Text('添加', style: TextStyle(fontSize: 12.5)),
               ),
             ],
           ),
+          if (c.readOnly)
+            const Padding(
+              padding: EdgeInsets.only(top: 4),
+              child: Text(
+                '只读模式：导入 / 扫描 / 移除文件夹已停用（原因见「关于」）。',
+                style: TextStyle(fontSize: 11.5, height: 1.5, color: Palette.amber),
+              ),
+            ),
           if (folders.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 10),
@@ -422,7 +451,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 trailing: IconButton(
                   icon: const Icon(Icons.remove_circle_outline, size: 18),
-                  onPressed: () => _confirmRemoveFolder(f.id, f.name),
+                  onPressed: c.readOnly
+                      ? null
+                      : () => _confirmRemoveFolder(f.id, f.name),
                 ),
               ),
           const SizedBox(height: 6),
@@ -432,6 +463,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: ActionButton(
                   icon: Icons.document_scanner_outlined,
                   label: '增量扫描',
+                  enabled: !c.readOnly,
                   onPressed: () => c.scan(force: false),
                 ),
               ),
@@ -440,6 +472,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: ActionButton(
                   icon: Icons.restart_alt,
                   label: '重新识别全部',
+                  enabled: !c.readOnly,
                   onPressed: () => c.scan(force: true),
                 ),
               ),
@@ -450,7 +483,9 @@ class _SettingsPageState extends State<SettingsPage> {
           // 想要「打开就自动更新」的人自己打开这个开关。
           SwitchListTile(
             value: c.autoScanOnBoot,
-            onChanged: (v) => unawaited(c.setAutoScanOnBoot(v)),
+            onChanged: c.readOnly
+                ? null
+                : (v) => unawaited(c.setAutoScanOnBoot(v)),
             dense: true,
             contentPadding: EdgeInsets.zero,
             title: const Text('启动时自动扫描', style: TextStyle(fontSize: 13.5)),

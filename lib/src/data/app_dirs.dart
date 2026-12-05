@@ -17,11 +17,15 @@ class AppDirs {
 
   final Directory root;
 
+  /// 只解析目录布局，**不创建目录**。
+  ///
+  /// 创建目录的职责只有一处：`BillStore.load()` 里的 `dirs.ensure()`——那里失败会
+  /// 进入只读模式并把原因摊给用户。以前这里也 `create(recursive: true)`，而且发生在
+  /// `runApp()` 之前：磁盘满 / 配额 / 安全软件把目录拦成文件时，异常直接抛出，
+  /// 窗口只剩启动白屏，3.0.2 的只读护栏根本走不到。
   static Future<AppDirs> resolve() async {
     final base = await getApplicationSupportDirectory();
-    final dir = Directory(p.join(base.path, 'wxbills'));
-    await dir.create(recursive: true);
-    return AppDirs(dir);
+    return AppDirs(Directory(p.join(base.path, 'wxbills')));
   }
 
   File get dataFile => File(p.join(root.path, 'data.json'));

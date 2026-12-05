@@ -643,6 +643,9 @@ class BillStore {
   ///
   /// 只动 `<support>/media/` 这份**副本**：记录里的本机原图（`path`）永远不碰。
   Future<int> pruneMedia() async {
+    // 只读模式下内存账本可能是空的（读盘失败），拿它当「保留清单」会把
+    // 账本仍在引用的原图全删掉——文件级写入也必须受只读护栏约束。
+    if (_readOnly) return 0;
     if (!await dirs.mediaDir.exists()) return 0;
     // 以「记录引用的文件名」为准，而不是从文件名反推 id：
     // 后者等于把 `<id>.<ext>` 这个约定硬编码进清理逻辑，任何命名变化
@@ -665,6 +668,8 @@ class BillStore {
 
   /// 清掉没有对应记录（或记录已删）的缩略图。
   Future<int> pruneThumbs() async {
+    // 同 pruneMedia：只读时内存账本是空的，绝不能拿空清单去删账本引用的缩略图。
+    if (_readOnly) return 0;
     if (!await dirs.thumbDir.exists()) return 0;
     // 同 pruneMedia：按「记录引用的文件名」保留，别从文件名反推 id。
     final keep = <String>{
