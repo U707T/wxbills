@@ -293,7 +293,7 @@ void main() {
   });
 
   // ------------------------------------------------------------ A3 月度/区间统计
-  testWidgets('A3 区间条：默认全部，切到本月立即只显示本月并显示该月合计', (tester) async {
+  testWidgets('A3 区间条：标题合计跟随区间，区间条不再重复同一份合计', (tester) async {
     final now = DateTime.now();
     final (tmp, controller) = await build(
       tester,
@@ -307,7 +307,10 @@ void main() {
     await tester.pumpWidget(WxBillsApp(controller: controller));
     await tester.pumpAndSettle();
 
-    expect(find.textContaining('全部 · 2 笔'), findsOneWidget);
+    // 默认「全部」：标题栏是整本账口径，区间条只标示/切换区间，不再写第二份合计
+    expect(find.textContaining('共 2 张 · 合计 ¥41.50'), findsOneWidget);
+    expect(find.text('全部'), findsOneWidget);
+    expect(find.textContaining('笔 ·'), findsNothing, reason: '同屏合计只能有一份（A3）');
     expect(find.text('¥ 10.50'), findsOneWidget);
 
     // 下一月：从「全部」先跳到本月
@@ -316,19 +319,24 @@ void main() {
     expect(controller.range, LedgerRange.current(now));
     expect(find.text('¥ 10.50'), findsNothing, reason: '上个月的记录不该出现在本月视图');
     expect(find.text('¥ 31'), findsOneWidget);
-    expect(find.textContaining('1 笔'), findsOneWidget);
     expect(
-      find.textContaining('${now.year}年${now.month}月'),
+      find.textContaining('${now.year}年${now.month}月 · 共 1 张 · 合计 ¥31'),
+      findsOneWidget,
+      reason: '标题合计必须跟随当前区间，不能还是整本账的口径',
+    );
+    expect(
+      find.text('${now.year}年${now.month}月'),
       findsOneWidget,
       reason: '区间条必须标出当前看的是哪个月',
     );
+    expect(find.textContaining('笔 ·'), findsNothing, reason: '同屏合计只能有一份（A3）');
 
     // 回到全部
     await tester.tap(find.widgetWithText(TextButton, '全部'));
     await tester.pumpAndSettle();
     expect(controller.range.isAll, isTrue);
     expect(find.text('¥ 10.50'), findsOneWidget);
-    expect(find.textContaining('全部 · 2 笔'), findsOneWidget);
+    expect(find.textContaining('共 2 张 · 合计 ¥41.50'), findsOneWidget);
 
     await cleanup(tester, tmp);
   });

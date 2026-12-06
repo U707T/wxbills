@@ -322,8 +322,13 @@ class Scanner {
       }
     }
 
-    for (final f in folders) {
-      store.touchFolder(f.id, DateTime.now().millisecondsSinceEpoch);
+    // 被用户点「停止」时这一轮并不完整（列目录/识别都可能只跑了半截），
+    // 不能刷新「上次扫描」时间：否则主界面会出现「上次扫描 刚刚 · 更新 N 张」，
+    // 时间来自本轮、N 却是中断时的半截数字（见 B2）。
+    if (!_cancelled) {
+      for (final f in folders) {
+        store.touchFolder(f.id, DateTime.now().millisecondsSinceEpoch);
+      }
     }
     // 墓碑不能在这里单独清：只清本机的话，下一次同步会把远端的墓碑原样合并回来
     // （清理等于没做）。过期墓碑的清理放在 SyncEngine.run() 里，随合并结果一起

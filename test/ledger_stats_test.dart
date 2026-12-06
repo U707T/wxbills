@@ -8,12 +8,13 @@ Bill bill(
   int fileModified = 0,
   int importedAt = 0,
   bool deleted = false,
+  double confidence = 0.9,
 }) => Bill(
   id: id,
   name: '$id.png',
   path: '/album/$id.png',
   amountCents: cents,
-  confidence: 0.9,
+  confidence: confidence,
   manual: false,
   fileModified: fileModified,
   importedAt: importedAt,
@@ -108,6 +109,21 @@ void main() {
       expect(stats.count, 2);
       expect(stats.sumCents, 100);
       expect(stats.unrecognized, 1);
+    });
+
+    test('待核对条数也按区间统计（与标题栏/列表同口径）', () {
+      final bills = [
+        bill('a', cents: 1000, fileModified: at(2026, 12, 2), confidence: 0.5),
+        bill('b', cents: 2000, fileModified: at(2026, 12, 3), confidence: 0.5),
+        bill('c', cents: 3000, fileModified: at(2026, 11, 3), confidence: 0.5),
+        bill('d', cents: 4000, fileModified: at(2026, 12, 4)),
+      ];
+      final dec = LedgerStats.of(bills, const LedgerRange.month(2026, 12));
+      expect(dec.count, 3);
+      expect(dec.review, 2, reason: '切到某月后「待核对」不能还是整本账的数字');
+      final all = LedgerStats.of(bills, const LedgerRange.all());
+      expect(all.review, 3);
+      expect(all.count, 4);
     });
 
     test('describe：千分位 + 未识别提示', () {

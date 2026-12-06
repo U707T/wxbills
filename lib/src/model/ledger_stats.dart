@@ -63,6 +63,7 @@ class LedgerStats {
     this.count = 0,
     this.sumCents = 0,
     this.unrecognized = 0,
+    this.review = 0,
   });
 
   /// 区间内未删除的记录数。
@@ -77,6 +78,12 @@ class LedgerStats {
   /// 用户会把偏低的合计误读成「少记了一笔」。
   final int unrecognized;
 
+  /// 区间内需要人工核对的记录数（置信度偏低的自动识别结果）。
+  ///
+  /// 和 [count]/[sumCents] 同源同口径：标题栏用这份统计，切到某个月时
+  /// 「待核对」也必须只剩这个月的条数，不能还是整本账的数字。
+  final int review;
+
   static const LedgerStats empty = LedgerStats();
 
   /// 记录归入哪个时间（见 [LedgerRange] 的口径说明）。
@@ -87,6 +94,7 @@ class LedgerStats {
     var count = 0;
     var sum = 0;
     var unrecognized = 0;
+    var review = 0;
     for (final b in bills) {
       if (b.deleted) continue;
       if (!range.contains(ledgerTimeOf(b))) continue;
@@ -97,8 +105,14 @@ class LedgerStats {
       } else {
         sum += cents;
       }
+      if (b.needsReview) review++;
     }
-    return LedgerStats(count: count, sumCents: sum, unrecognized: unrecognized);
+    return LedgerStats(
+      count: count,
+      sumCents: sum,
+      unrecognized: unrecognized,
+      review: review,
+    );
   }
 
   /// 一句话展示：`12 笔 · ¥1,234.5`，未识别时补 `· 2 张未识别`。

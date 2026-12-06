@@ -664,6 +664,10 @@ class AppController extends ChangeNotifier {
     _cancelRequested = false;
     // 扫描会改写账本：上一笔「撤销」快照这时已经过时，不能再拿来覆盖扫描结果
     _undoBill = null;
+    // 新一轮开始先清掉上一轮摘要：扫描进行中工具栏还挂着上一轮的
+    // 「更新 N 张 · M 张未识别」，会和新的进度条并排显示两个口径（B2）。
+    _lastScan = const LastScanSummary();
+    _lastScanMessage = '';
     _scanning = true;
     _setBusy(true, force ? '重新识别全部…' : '正在识别金额…', 0);
     try {
@@ -682,22 +686,39 @@ class AppController extends ChangeNotifier {
           }
         },
       );
-      _lastScanMessage = result.message;
-      _lastScan = LastScanSummary(
-        total: result.total,
-        updated: result.updated,
-        unrecognized: result.failed,
-        loadFailed: result.loadFailed,
-        message: result.message,
-      );
+      final stopped = _cancelRequested;
+      if (stopped) {
+        // 用户中途点「停止」：scanner 仍会返回半截 ScanProgress（已识别的是真实
+        // 落盘结果），但它不是「最近一次扫描」的完整结果，写进摘要会让工具栏
+        // 长期显示「时间来自本轮、数字是半截」的假象。文案必须说清已停止。
+        _lastScan = const LastScanSummary();
+        _lastScanMessage = '';
+      } else {
+        _lastScanMessage = result.message;
+        _lastScan = LastScanSummary(
+          total: result.total,
+          updated: result.updated,
+          unrecognized: result.failed,
+          loadFailed: result.loadFailed,
+          message: result.message,
+        );
+      }
       _setBusy(false, '', 0);
       _notify();
-      // 用户亲手点的「扫描识别」一定要有回音（哪怕结果是「没变化」），
-      // 否则点了没反应会让人以为按钮坏了；非用户触发（启动自动扫描）
-      // 只在真有更新时说话，避免开机就弹一条没用的提示。
-      if (!silent || result.updated > 0) showToast(result.message);
-      if (result.updated > 0) _scheduleAutoSync();
+      if (stopped) {
+        showToast('扫描已停止，已更新 ${result.updated} 张；本次结果不计入「上次扫描」');
+      } else {
+        // 用户亲手点的「扫描识别」一定要有回音（哪怕结果是「没变化」），
+        // 否则点了没反应会让人以为按钮坏了；非用户触发（启动自动扫描）
+        // 只在真有更新时说话，避免开机就弹一条没用的提示。
+        if (!silent || result.updated > 0) showToast(result.message);
+        if (result.updated > 0) _scheduleAutoSync();
+      }
     } catch (e) {
+      // 本轮没跑完：旧摘要和本次扫描时间可能已经对不上（时间刷新了、数字还是
+      // 上一轮的），一起清掉，别让工具栏显示来源不明的数字（B2）。
+      _lastScan = const LastScanSummary();
+      _lastScanMessage = '';
       _setBusy(false, '', 0);
       showToast('扫描失败：$e');
     } finally {
@@ -894,8 +915,9 @@ class AppController extends ChangeNotifier {
 
   /// 编辑框里「最近用过的备注」：当前记录自带的排第一，其余按 `updatedAt` 倒序去重。
   ///
-  /// 记录量在几百到几千条，遍历一次可以忽略；刻意不缓存，否则刚改完备注
-  /// 候选还停在旧值上。只取 [limit] 条，避免把编辑框撑成一面墙。
+  /// 只看**未删除**的记录（墓碑上的备注已经没用了）；记录量在几百到几千条，
+  /// 遍历一次可以忽略；刻意不缓存，否则刚改完备注候选还停在旧值上。
+  /// 只取 [limit] 条，避免把编辑框撑成一面墙。
   List<String> noteSuggestions(Bill bill, {int limit = 8}) {
     final seen = <String>{};
     final out = <String>[];
@@ -907,7 +929,9 @@ class AppController extends ChangeNotifier {
     }
 
     add(bill.note);
-    final rest = store.allIncludingDeleted
+    // 只用还在用的备注：已删除（墓碑）记录的备注不该重新出现在候选里，
+    // 否则用户刚删掉一位客户的记录，下次编辑又会被推荐同一个备注。
+    final rest = store.liveBills
         .where((b) => b.id != bill.id && b.note.trim().isNotEmpty)
         .toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
@@ -922,13 +946,19 @@ class AppController extends ChangeNotifier {
 
   /// 导出 CSV：落在 `<数据目录>/export/`，返回完整路径给界面展示/复制。
   ///
-  /// 导出是**纯读**操作：不调用 `store.save()`、不清理 `thumbs/`/`media/`，
-  /// 唯一的写就是 `export/` 里的产物。
+  /// 导出是**纯读**操作：不清理 `thumbs/`/`media/`，唯一的写就是 `export/` 里的产物。
+  /// 但导出前会 `await store.save()` 把在途的保存刷完（界面上的 `_persist()` 是
+  /// fire-and-forget）：否则备份里的 `data.json` 可能比 CSV/内存账本落后一笔。
   Future<ExportResult> exportCsv() async {
     if (store.readOnly) {
       return ExportResult.failure(
         '只读模式：账本没读全，先按提示处理数据目录/数据文件后再导出',
       );
+    }
+    try {
+      await store.save();
+    } catch (e) {
+      return ExportResult.failure('导出前保存账本失败：$e');
     }
     final result = await LedgerExporter(
       dirs,
@@ -943,6 +973,13 @@ class AppController extends ChangeNotifier {
       return ExportResult.failure(
         '只读模式：账本没读全，先按提示处理数据目录/数据文件后再导出',
       );
+    }
+    // 备份会原样复制 data.json：先把待写的保存 flush 掉，保证备份里的账本
+    // 不比内存/CSV 少最后一笔（`save()` 内部按队列串行，await 它就是 flush）。
+    try {
+      await store.save();
+    } catch (e) {
+      return ExportResult.failure('导出前保存账本失败：$e');
     }
     final result = await LedgerExporter(
       dirs,

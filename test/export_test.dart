@@ -60,6 +60,19 @@ void main() {
       expect(line, contains('"客户, ""A""\n第二行"'));
     });
 
+    test('Excel 公式注入防护：= + - @ 开头的单元格加前导单引号按文本处理', () {
+      final csv = ledgerCsv([
+        bill('a', 2450, name: '=cmd.png', note: '@SUM(A1)'),
+        bill('b', 100, name: '+1.png', note: '-2+3'),
+      ]);
+      final lines = csv.split('\r\n');
+      expect(lines[1], contains('"\'=cmd.png"'));
+      expect(lines[1], contains('"\'@SUM(A1)"'));
+      expect(lines[2], contains('"\'+1.png"'));
+      expect(lines[2], contains('"\'-2+3"'));
+      expect(lines[1], contains('"24.50"'), reason: '正常金额不能被误加前缀');
+    });
+
     test('未识别金额留空；墓碑也导出并标出来', () {
       final csv = ledgerCsv([
         bill('a', null, deleted: true, fileModified: 0),

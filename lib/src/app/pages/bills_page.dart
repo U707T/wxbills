@@ -205,32 +205,34 @@ class _BillsPageState extends State<BillsPage> {
     }
   }
 
-  /// 标题栏副标题：记录数 + 合计 + 异常项。
+  /// 标题栏副标题：当前区间的合计 + 异常项（A3）。
+  ///
+  /// 口径必须和列表筛选同源（都用 [AppController.range]）：否则切到某个月后，
+  /// 标题还写着整本账的「共 N 张 · 合计 ¥X」，和下面的区间条并排就是两个
+  /// 对不上的数字。区间条只负责切区间，不再重复同一份合计。
   String _subtitle() {
-    final buf = StringBuffer(
-        '共 ${c.totalCount} 张 · 合计 ¥${Bill.formatCents(c.totalSumCents)}');
-    if (c.store.unrecognizedCount > 0) {
-      buf.write(' · ${c.store.unrecognizedCount} 张未识别');
+    final stats = c.rangeStats;
+    final buf = StringBuffer();
+    if (!c.range.isAll) buf.write('${c.range.label} · ');
+    buf.write(
+        '共 ${stats.count} 张 · 合计 ¥${Bill.formatCents(stats.sumCents)}');
+    if (stats.unrecognized > 0) {
+      buf.write(' · ${stats.unrecognized} 张未识别');
     }
-    if (c.store.reviewCount > 0) {
-      buf.write(' · ${c.store.reviewCount} 张待核对');
+    if (stats.review > 0) {
+      buf.write(' · ${stats.review} 张待核对');
     }
     return buf.toString();
   }
 
-  /// 统计区间条（月度/全部）：既显示「这个月收了多少」，也用来筛列表。
+  /// 统计区间条（月度/全部）：只负责「切区间」和标出正在看哪一段。
   ///
-  /// 只做「上一月 / 下一月 / 全部」三种操作：记账核对的单位就是月，
-  /// 再自由一点的区间选择器成本高、日常也用不上。
+  /// 合计/笔数已经上移到标题栏副标题（同一份 [LedgerStats]，同一口径），
+  /// 这里再写一遍就是同屏两个合计（A3 反馈的问题）。
   Widget _rangeBar({required bool narrow}) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final stats = c.rangeStats;
     final active = !c.range.isAll;
-    final full = '${c.range.label} · ${stats.describe()}';
-    // 窄窗口放不下「未识别」那一段：金额和笔数优先，完整信息挂 tooltip。
-    final label = narrow
-        ? '${c.range.label} ¥${Bill.formatCents(stats.sumCents)} · ${stats.count} 笔'
-        : full;
+    final label = c.range.label;
     return Container(
       decoration: BoxDecoration(
         color: dark ? Palette.darkCard : Palette.card,
@@ -257,7 +259,7 @@ class _BillsPageState extends State<BillsPage> {
             Expanded(
               child: Tooltip(
                 message: active
-                    ? '按原图文件时间归类，点「全部」看整本账'
+                    ? '列表与标题合计都按这一月统计，点「全部」看整本账'
                     : '点 ‹ › 按月看，或点右侧「本月」',
                 child: Text(
                   label,

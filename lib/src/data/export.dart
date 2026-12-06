@@ -56,7 +56,27 @@ String ledgerCsv(Iterable<Bill> bills) {
   return buf.toString();
 }
 
-String _csvCell(String value) => '"${value.replaceAll('"', '""')}"';
+String _csvCell(String value) {
+  // Excel 公式注入防护：以 `= + - @`（以及制表符/回车）开头的单元格会被 Excel
+  // 当成公式执行。文件名与备注都来自用户输入/相册，导出前加一个前导单引号
+  // 强制按文本读取（文件里会多出一个 `'`，但 Excel 显示时不会）。
+  final guarded = _needsFormulaGuard(value) ? "'$value" : value;
+  return '"${guarded.replaceAll('"', '""')}"';
+}
+
+bool _needsFormulaGuard(String value) {
+  if (value.isEmpty) return false;
+  switch (value.codeUnitAt(0)) {
+    case 0x3D: // =
+    case 0x2B: // +
+    case 0x2D: // -
+    case 0x40: // @
+    case 0x09: // tab
+    case 0x0D: // CR
+      return true;
+  }
+  return false;
+}
 
 /// 导出用的时间文本（本地时区，秒级）。
 String formatExportTime(int ms) {

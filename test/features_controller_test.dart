@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:wxbills/src/app/app_controller.dart';
 import 'package:wxbills/src/data/app_dirs.dart';
 import 'package:wxbills/src/data/store.dart';
@@ -46,6 +47,38 @@ class SilentSource implements PhotoSource {
   Future<Uint8List?> readOriginal(String path) async => null;
 }
 
+/// 可控扫描源：指定相册里的图片，并能在识别某一张时回调一次。
+/// 用来模拟「扫描进行中用户点了停止」（B2）。
+class ScanSource extends SilentSource {
+  ScanSource(this.images);
+
+  final List<String> images;
+  void Function()? onLoad;
+
+  @override
+  Future<List<PhotoRef>> listImages(
+    String folderPath, {
+    String folderId = '',
+  }) async => [
+    for (final path in images)
+      PhotoRef(
+        path: path,
+        name: path.split('/').last,
+        modified: 1700000000000,
+        size: 10,
+        folderId: folderId,
+      ),
+  ];
+
+  @override
+  Future<OcrImage?> loadForOcr(String path, {int maxDim = 1600}) async {
+    final cb = onLoad;
+    onLoad = null;
+    cb?.call();
+    return null;
+  }
+}
+
 Bill bill(
   String id, {
   int? cents = 1050,
@@ -73,6 +106,7 @@ Bill bill(
 Future<(Directory, BillStore, AppController)> setup({
   List<Bill> bills = const [],
   bool addFolder = false,
+  PhotoSource? source,
 }) async {
   final tmp = await Directory.systemTemp.createTemp('wxbills_feat');
   final dirs = AppDirs(Directory('${tmp.path}/data'));
@@ -84,7 +118,11 @@ Future<(Directory, BillStore, AppController)> setup({
     store.put(b);
   }
   await store.save();
-  final c = AppController(dirs: dirs, store: store, source: SilentSource());
+  final c = AppController(
+    dirs: dirs,
+    store: store,
+    source: source ?? SilentSource(),
+  );
   await c.init();
   return (tmp, store, c);
 }
@@ -230,6 +268,51 @@ void main() {
     });
   });
 
+  group('B2 扫描摘要生命周期', () {
+    test('新一轮开始清空旧摘要；中途取消不写半截结果、不刷新扫描时间、提示已停止', () async {
+      final src = ScanSource([
+        '/album/a.png',
+        '/album/b.png',
+        '/album/c.png',
+      ]);
+      final (tmp, store, c) = await setup(addFolder: true, source: src);
+
+      // 第一轮正常跑完：摘要里有 3 张
+      await c.scan(force: false);
+      expect(c.lastScan.hasResult, isTrue, reason: '正常完成应留下摘要');
+      expect(c.lastScan.updated, 3);
+      expect(c.lastScanAt, greaterThan(0));
+
+      // 造一个已知的旧扫描时间，用来判断取消的一轮有没有把它刷新
+      store.touchFolder(store.folders.first.id, 12345);
+
+      var clearedDuringScan = false;
+      src.onLoad = () {
+        // 已经在扫描中（还没结束）：工具栏不能还挂着上一轮的摘要
+        clearedDuringScan = !c.lastScan.hasResult;
+        c.cancelBusy();
+      };
+      await c.scan(force: true);
+
+      expect(clearedDuringScan, isTrue, reason: '开始新一轮时就要清空上一轮摘要');
+      expect(
+        c.lastScan.hasResult,
+        isFalse,
+        reason: '中途取消返回的是半截进度，不能写成「最近一次扫描」',
+      );
+      expect(c.lastScan.updated, 0);
+      expect(
+        c.lastScanAt,
+        12345,
+        reason: '被取消的一轮不完整，不能把「上次扫描」时间刷成现在',
+      );
+      expect(c.toast, contains('已停止'));
+      expect(c.busy, isFalse);
+
+      await clean(tmp);
+    });
+  });
+
   group('B6 备注候选', () {
     test('当前备注排第一，其余按最近修改倒序、去重、限条数', () async {
       final (tmp, _, c) = await setup(
@@ -248,6 +331,26 @@ void main() {
 
       final limited = c.noteSuggestions(c.store.byId('a')!, limit: 2);
       expect(limited.length, 2);
+
+      await clean(tmp);
+    });
+
+    test('已删除（墓碑）记录的备注不会再出现在候选里', () async {
+      final (tmp, store, c) = await setup(
+        bills: [
+          bill('a', note: '在用的备注'),
+          bill('b', note: '已删除客户的备注'),
+        ],
+      );
+      store.remove('b');
+
+      final suggestions = c.noteSuggestions(store.byId('a')!);
+      expect(suggestions, contains('在用的备注'));
+      expect(
+        suggestions,
+        isNot(contains('已删除客户的备注')),
+        reason: '墓碑上的备注已经没用了，不该在编辑时被推荐',
+      );
 
       await clean(tmp);
     });
@@ -282,6 +385,25 @@ void main() {
       expect(r.ok, isTrue);
       expect(File(r.path).existsSync(), isTrue);
       expect(r.message, contains(r.path));
+      await clean(tmp);
+    });
+
+    test('备份导出前先 flush 待写数据：data.json 不会比内存账本落后一笔', () async {
+      final (tmp, store, c) = await setup(bills: [bill('a', cents: 1000)]);
+      // 模拟界面里的保存还没落盘（_persist 是 fire-and-forget）：
+      // 只改内存账本，不 await save。
+      store.put(bill('b', cents: 2450));
+
+      final r = await c.exportBackup();
+      expect(r.ok, isTrue, reason: r.message);
+      final backupJson =
+          await File(p.join(r.path, 'data.json')).readAsString();
+      expect(
+        backupJson,
+        contains('"id":"b"'),
+        reason: '导出前要 await save() 把在途写入刷完，否则备份比账本少最后一笔',
+      );
+
       await clean(tmp);
     });
   });
