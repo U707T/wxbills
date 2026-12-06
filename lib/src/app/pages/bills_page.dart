@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../model/bill.dart';
+import '../../model/ledger_stats.dart';
 import '../../platform/window_shell.dart';
 import '../app_controller.dart';
 import '../layout.dart';
@@ -148,7 +149,12 @@ class _BillsPageState extends State<BillsPage> {
   Future<void> _editBill(Bill bill) async {
     final result = await showDialog<_EditResult>(
       context: context,
-      builder: (_) => _AmountDialog(bill: bill),
+      builder: (_) => _AmountDialog(
+        bill: bill,
+        // 备注候选在打开对话框时算一次：同一位客户/同一种来源的备注
+        // 反复手打是最常见的小摩擦（B6）
+        noteSuggestions: c.noteSuggestions(bill),
+      ),
     );
     if (result == null) return;
     // cleared = 撤回这次识别，回到「未识别」；value = 正常落盘
@@ -212,7 +218,147 @@ class _BillsPageState extends State<BillsPage> {
     return buf.toString();
   }
 
-  /// 工具条右侧那句：没筛选时显示「上次扫描」，有筛选时显示筛选结果。
+  /// 统计区间条（月度/全部）：既显示「这个月收了多少」，也用来筛列表。
+  ///
+  /// 只做「上一月 / 下一月 / 全部」三种操作：记账核对的单位就是月，
+  /// 再自由一点的区间选择器成本高、日常也用不上。
+  Widget _rangeBar({required bool narrow}) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final stats = c.rangeStats;
+    final active = !c.range.isAll;
+    final full = '${c.range.label} · ${stats.describe()}';
+    // 窄窗口放不下「未识别」那一段：金额和笔数优先，完整信息挂 tooltip。
+    final label = narrow
+        ? '${c.range.label} ¥${Bill.formatCents(stats.sumCents)} · ${stats.count} 笔'
+        : full;
+    return Container(
+      decoration: BoxDecoration(
+        color: dark ? Palette.darkCard : Palette.card,
+        border: Border(
+          bottom: BorderSide(color: dark ? Palette.darkLine : Palette.line),
+        ),
+      ),
+      padding: EdgeInsets.fromLTRB(narrow ? 6 : 10, 2, narrow ? 6 : 10, 2),
+      child: ContentWidth(
+        child: Row(
+          children: [
+            IconButton(
+              onPressed: () => c.stepRange(-1),
+              tooltip: active ? '上一月' : '跳到本月',
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 32, height: 30),
+              icon: Icon(
+                Icons.chevron_left,
+                size: 20,
+                color: dark ? Palette.darkTextDim : Palette.textDim,
+              ),
+            ),
+            Expanded(
+              child: Tooltip(
+                message: active
+                    ? '按原图文件时间归类，点「全部」看整本账'
+                    : '点 ‹ › 按月看，或点右侧「本月」',
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: narrow ? 11 : 12,
+                    fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+                    color: active
+                        ? Palette.greenDark
+                        : (dark ? Palette.darkText : Palette.text),
+                  ),
+                ),
+              ),
+            ),
+            IconButton(
+              onPressed: () => c.stepRange(1),
+              tooltip: active ? '下一月' : '跳到本月',
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 32, height: 30),
+              icon: Icon(
+                Icons.chevron_right,
+                size: 20,
+                color: dark ? Palette.darkTextDim : Palette.textDim,
+              ),
+            ),
+            TextButton(
+              onPressed: active
+                  ? c.showAllRange
+                  : () => c.setRange(LedgerRange.current()),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: const Size(0, 30),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: Text(
+                active ? '全部' : '本月',
+                style: TextStyle(fontSize: narrow ? 11 : 12),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 最近一次扫描的完整摘要（B2）：工具栏那行被截断时，点开看全文。
+  Future<void> _showScanSummary() async {
+    final scan = c.lastScan;
+    if (!scan.hasResult) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('最近一次扫描'),
+        content: SizedBox(
+          width: 400,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '共 ${scan.total} 张 · 更新 ${scan.updated} 张 · '
+                  '未识别 ${scan.unrecognized} 张',
+                  style: const TextStyle(fontSize: 13, height: 1.6),
+                ),
+                if (scan.loadFailed > 0)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      '其中 ${scan.loadFailed} 张连图片都没读出来（HEIC 解码失败、'
+                      'SAF 授权抖动、大图内存不足等），不是识别算法的问题。',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        height: 1.5,
+                        color: Palette.amber,
+                      ),
+                    ),
+                  ),
+                const SizedBox(height: 10),
+                SelectableText(
+                  scan.message,
+                  style: const TextStyle(fontSize: 12.5, height: 1.6),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 工具条右侧那句：没筛选时显示「上次扫描 + 最近一次结果」，有筛选时显示筛选结果。
   ///
   /// 以前这里永远是「当前 N 张 · ¥X」，没筛选时和标题栏的「共 N 张 · 合计 ¥X」
   /// 完全重复。现在把位置让给「上次扫描」——启动不再自动扫描之后，
@@ -220,13 +366,24 @@ class _BillsPageState extends State<BillsPage> {
   String _toolbarHint() {
     if (c.query.trim().isEmpty) {
       final at = c.lastScanAt;
-      if (at == 0) return c.totalCount == 0 ? '还没扫描过' : '未记录扫描时间';
-      return '上次扫描 ${_ago(at)}';
+      final base = at == 0
+          ? (c.totalCount == 0 ? '还没扫描过' : '未记录扫描时间')
+          : '上次扫描 ${_ago(at)}';
+      // B2：扫描结果不能只靠一句 3 秒 toast——「更新了几张、还有几张没识别」
+      // 要长期留在主界面上；点这一行能看完整摘要（含读图失败等细节）。
+      final scan = c.lastScan;
+      if (!scan.hasResult) return base;
+      final buf = StringBuffer(base);
+      buf.write(' · 更新 ${scan.updated} 张');
+      if (scan.unrecognized > 0) buf.write(' · ${scan.unrecognized} 张未识别');
+      return buf.toString();
     }
     // 金额一个都没命中时列表是全量的（为了「定位」还能跳到最接近的一张），
     // 必须说清「不是没反应，是这个金额没有」，否则用户只会以为搜索框坏了。
     final miss = c.queryNote;
-    if (miss.isNotEmpty) return '$miss，显示全部 ${c.totalCount} 张';
+    if (miss.isNotEmpty) {
+      return c.queryNoteShowsAll ? '$miss，显示全部 ${c.visibleBills.length} 张' : miss;
+    }
     return '当前 ${c.visibleBills.length} 张 · ¥${Bill.formatCents(c.visibleSumCents)}';
   }
 
@@ -329,6 +486,8 @@ class _BillsPageState extends State<BillsPage> {
         ),
         // 只读模式常驻警示：不可关闭，保证任何时刻用户都知道「改也不会保存」
         if (c.readOnly) _readOnlyBanner(),
+        // 月度/全部统计条：用户日常真正要回答的是「这个月收了多少」
+        _rangeBar(narrow: narrow),
         _toolbar(narrow: narrow),
         if (c.busy)
           BusyBar(
@@ -344,12 +503,15 @@ class _BillsPageState extends State<BillsPage> {
                   detail: c.store.folders.isEmpty
                       ? '授权一个存放收款单截图的文件夹，\n应用会自动识别每张图的金额并按金额排序。'
                       : c.query.trim().isNotEmpty
-                          ? '当前筛选条件下没有记录。'
+                          ? '${c.queryNote.isNotEmpty ? c.queryNote : '当前筛选条件下没有记录。'}'
+                              '${c.range.isAll ? '' : '\n当前只看 ${c.range.label}；点上方「全部」查看整本账。'}'
                           : c.totalCount == 0
                               // 启动不再自动扫描，所以「有目录但没记录」时
                               // 直接告诉用户下一步该点哪里，而不是让他以为相册是空的
                               ? '相册还没扫描过。\n点下面的「扫描识别」读取一次即可，之后只有你点它才会刷新。'
-                              : '相册里没有新的图片。',
+                              : !c.range.isAll
+                                  ? '${c.range.label}没有记录。\n点上方「全部」查看整本账，或用 ‹ › 翻到别的月份。'
+                                  : '相册里没有新的图片。',
                   action: c.store.folders.isEmpty
                       ? FilledButton.icon(
                           // 只读模式：任何会写盘的操作都置灰，别给用户「点了就行」的假象
@@ -475,11 +637,72 @@ class _BillsPageState extends State<BillsPage> {
       tooltip: c.readOnly
           ? '只读模式：先按提示处理数据目录/数据文件后再操作'
           : c.syncFailed
-              ? '上次同步失败：${c.store.sync.lastSyncMessage}\n点一下重试'
+              ? '上次同步失败：${c.store.sync.lastSyncMessage}\n点一下看原因/重试'
               : '立即同步（WebDAV）',
       compact: compact,
-      onPressed: c.readOnly ? null : () => c.runSync(),
+      onPressed: c.readOnly ? null : _onSyncPressed,
     );
+  }
+
+  /// 点同步：上次失败时先弹说明卡，成功过就直接同步。
+  ///
+  /// 移动端原来只有一个 `cloud_off` 图标 + tooltip，而 tooltip 要长按才出来，
+  /// 等于「同步失败」在手机上没有任何可读的入口；完整消息只写在设置页里，
+  /// 而设置页不是首屏。说明卡把「失败原因 + 去设置检查 + 重试」一次给全。
+  Future<void> _onSyncPressed() async {
+    if (c.readOnly) return;
+    if (c.syncFailed) {
+      await _showSyncFailureCard();
+      return;
+    }
+    await c.runSync();
+  }
+
+  Future<void> _showSyncFailureCard() async {
+    final message = c.store.sync.lastSyncMessage;
+    final goSettings = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('上次同步失败'),
+        content: SizedBox(
+          width: 400,
+          child: SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '本机账本没有受影响，修好下面这个问题后重试即可。',
+                  style: TextStyle(fontSize: 12.5, height: 1.6),
+                ),
+                const SizedBox(height: 10),
+                SelectableText(
+                  message.isEmpty ? '这次失败没有留下原因' : message,
+                  style: const TextStyle(fontSize: 12.5, height: 1.6),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('关闭'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('去设置检查'),
+          ),
+          FilledButton(
+            onPressed: () {
+              Navigator.pop(ctx, false);
+              unawaited(c.runSync());
+            },
+            child: const Text('重试'),
+          ),
+        ],
+      ),
+    );
+    if (goSettings == true) widget.onOpenSettings();
   }
 
   Future<void> _deleteBill(Bill bill) async {
@@ -508,7 +731,7 @@ class _BillsPageState extends State<BillsPage> {
   Widget _toolbar({required bool narrow}) {
     // 金额没命中时（列表退回全量）把这行提示染成琥珀色：它此刻是唯一的反馈
     final miss = c.query.trim().isNotEmpty && c.queryNote.isNotEmpty;
-    final hint = Text(
+    final hintText = Text(
       _toolbarHint(),
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
@@ -522,6 +745,22 @@ class _BillsPageState extends State<BillsPage> {
                 : Palette.textDim,
       ),
     );
+    // B2：没在查询时，这一行代表「最近一次扫描」，点开能看完整摘要。
+    // 查询态下同一行显示的是筛选结果，不能做成「点开扫描详情」的按钮。
+    final canOpenScan = c.query.trim().isEmpty && c.lastScan.hasResult;
+    final hint = canOpenScan
+        ? Tooltip(
+            message: '点开最近一次扫描的完整结果',
+            child: InkWell(
+              onTap: () => unawaited(_showScanSummary()),
+              borderRadius: BorderRadius.circular(6),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+                child: hintText,
+              ),
+            ),
+          )
+        : hintText;
     return ContentWidth(
       child: Padding(
         padding: EdgeInsets.fromLTRB(narrow ? 10 : 14, 10, narrow ? 10 : 14, 4),
@@ -655,7 +894,7 @@ class _BillsPageState extends State<BillsPage> {
                 enabled: !c.readOnly,
                 onPressed: canRefresh
                     ? () => _confirmRefresh(visible.isEmpty ? c.allBills : visible)
-                    : () => c.runSync(),
+                    : _onSyncPressed,
               ),
             ),
           ],
@@ -687,9 +926,12 @@ class _EditResult {
 /// `showDialog` 返回时路由的退场动画还没播完，控件仍会读 controller，
 /// 在外部 dispose 会直接抛 "A TextEditingController was used after being disposed"。
 class _AmountDialog extends StatefulWidget {
-  const _AmountDialog({required this.bill});
+  const _AmountDialog({required this.bill, this.noteSuggestions = const []});
 
   final Bill bill;
+
+  /// 最近用过的备注（当前记录自带的排第一），点一下填入，省得反复手打（B6）。
+  final List<String> noteSuggestions;
 
   @override
   State<_AmountDialog> createState() => _AmountDialogState();
@@ -770,6 +1012,47 @@ class _AmountDialogState extends State<_AmountDialog> {
               style: const TextStyle(fontSize: 13.5),
               onSubmitted: (_) => _submit(),
             ),
+            if (widget.noteSuggestions.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                '最近用过的备注（点一下填入）',
+                style: TextStyle(fontSize: 11, color: Palette.textDim),
+              ),
+              const SizedBox(height: 4),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 96),
+                child: SingleChildScrollView(
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 2,
+                    children: [
+                      for (final note in widget.noteSuggestions)
+                        ActionChip(
+                          label: Text(
+                            note,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          onPressed: () => setState(() {
+                            _note.text = note;
+                            _note.selection = TextSelection.collapsed(
+                              offset: note.length,
+                            );
+                          }),
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 0,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 10),
             Text(
               widget.bill.name,

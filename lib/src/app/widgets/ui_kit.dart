@@ -362,7 +362,9 @@ class EmptyHint extends StatelessWidget {
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
     return Center(
-      child: Padding(
+      // 可滚动：只读横幅 + 统计条 + 工具条同时存在时，矮窗口（或 800×600 的
+      // 测试视口）里这几行会把纯 Column 撑溢出。空态本来也不该有「看不全」。
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(28),
         child: Column(
           mainAxisSize: MainAxisSize.min,

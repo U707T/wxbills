@@ -7,10 +7,12 @@ import '../ocr/amount_reader.dart';
 
 import '../data/app_dirs.dart';
 import '../data/copy_plan.dart';
+import '../data/export.dart';
 import '../data/scanner.dart';
 import '../data/store.dart';
 import '../model/bill.dart';
 import '../model/bill_query.dart';
+import '../model/ledger_stats.dart';
 import '../platform/photo_source.dart';
 import '../platform/window_shell.dart';
 import '../webdav/sync.dart';
@@ -42,6 +44,39 @@ enum SortMode {
   final String label;
 }
 
+/// 最近一次扫描的结构化摘要（只存在内存里，不写账本）。
+///
+/// 存在的理由：扫描结果原来只有一句 3 秒就消失的 toast，主界面工具栏只显示
+/// 「上次扫描 X 分钟前」。想核对「这次到底更新了几张、还有几张没识别」时
+/// 已经看不到了，只能再扫一遍。这里把 [ScanProgress] 的关键数字留下来，
+/// 由主界面长期展示，点开还能看完整文案（=「识别诊断」用的同一份 [message]）。
+class LastScanSummary {
+  const LastScanSummary({
+    this.total = 0,
+    this.updated = 0,
+    this.unrecognized = 0,
+    this.loadFailed = 0,
+    this.message = '',
+  });
+
+  /// 本次列到的图片总数。
+  final int total;
+
+  /// 本次新增或更新（金额/缩略图有变化）的条数。
+  final int updated;
+
+  /// 识别跑完但没得出金额的条数（含读图失败，界面只说「未识别」）。
+  final int unrecognized;
+
+  /// 连图片都没读出来的条数（HEIC/SAF/OOM），摘要卡里单独提一句。
+  final int loadFailed;
+
+  /// 扫描收尾的完整文案（诊断、点开摘要时展示）。
+  final String message;
+
+  bool get hasResult => message.isNotEmpty;
+}
+
 /// 应用状态：数据 + 扫描 + 同步 + 筛选排序。
 ///
 /// 刻意只用一个 [ChangeNotifier]：界面规模不大，一个状态源比多层
@@ -68,6 +103,13 @@ class AppController extends ChangeNotifier {
   String _query = '';
   SortMode get sort => _sort;
   String get query => _query;
+
+  /// 统计区间（默认「全部」，保持原来「打开就看到整本账」的行为）。
+  ///
+  /// 区间**同时用于筛选列表和统计**：切到某个月时列表只剩那个月的记录，
+  /// 所以它必须进 [_visibleCache] 的失效键（漏了就是切了月份还显示旧数）。
+  LedgerRange _range = const LedgerRange.all();
+  LedgerRange get range => _range;
 
   // ---- 运行状态
   bool _busy = false;
@@ -106,6 +148,16 @@ class AppController extends ChangeNotifier {
   String get toast => _toast;
   int get toastSeq => _toastSeq;
 
+  /// 带动作的 toast（目前只有「撤销」）。空串表示这条提示没有按钮。
+  ///
+  /// 放在 controller 而不是让页面自己弹 SnackBar：扫描/同步/编辑结果都从
+  /// controller 产生，界面层只是唯一的显示出口；这样「撤销」在列表页和设置页
+  /// （把编辑入口放过去时）都能用，不必复制一份。
+  String _toastActionLabel = '';
+  VoidCallback? _toastAction;
+  String get toastActionLabel => _toastActionLabel;
+  VoidCallback? get toastAction => _toastAction;
+
   /// 正在闪烁高亮的记录 id（「定位」跳转后闪一下）。
   String? _flashId;
   String? get flashId => _flashId;
@@ -121,6 +173,11 @@ class AppController extends ChangeNotifier {
   /// 最近一次扫描的结果文案（不落盘，只给界面和诊断用）。
   String _lastScanMessage = '';
   String get lastScanMessage => _lastScanMessage;
+
+  /// 最近一次扫描的结构化结果：主界面要长期显示「更新了 N 张 / 未识别 M 张」，
+  /// 只留一句 3 秒就消失的 toast 等于没留（见 [LastScanSummary]）。
+  LastScanSummary _lastScan = const LastScanSummary();
+  LastScanSummary get lastScan => _lastScan;
 
   /// 当前正在跑的是扫描 / 刷新日期（决定界面上要不要显示「停止」）。
   bool _scanning = false;
@@ -146,11 +203,26 @@ class AppController extends ChangeNotifier {
   int _visibleCacheRevision = -1;
   String _visibleCacheQuery = '';
   SortMode? _visibleCacheSort;
+  LedgerRange? _visibleCacheRange;
   int _visibleSumCache = 0;
+
+  /// 区间统计的缓存。它不受查询/排序影响，只随数据和区间变化——
+  /// 每帧重新遍历几百条虽然不慢，但没必要。
+  LedgerStats _rangeStatsCache = LedgerStats.empty;
+  int _rangeStatsRevision = -1;
+  LedgerRange? _rangeStatsRange;
 
   /// 金额查询一个都没命中时的说明（「没有 ¥66 的记录」），正常为空串。
   /// 见 [BillQuery.missHint]：这时列表**不筛窄**，否则「定位」就没得跳了。
   String _queryNote = '';
+
+  /// 出现 [queryNote] 时列表是不是「退回全量」。
+  ///
+  /// 金额查询没命中会保留全量（为了「定位」还能跳最接近的一张），
+  /// 文字查询没命中则应该真的空列表——两种情况提示措辞不同，
+  /// 界面靠这个标记决定要不要补一句「显示全部 N 张」。
+  bool _queryNoteShowsAll = false;
+  bool get queryNoteShowsAll => _queryNoteShowsAll;
 
   /// 扫描进度通知节流：一张图一次 notifyListeners 会让整页重建几百次，
   /// 进度条根本看不出区别，却把主线程占满（列表滚动会明显卡）。
@@ -219,13 +291,19 @@ class AppController extends ChangeNotifier {
     if (cached != null &&
         rev == _visibleCacheRevision &&
         _query == _visibleCacheQuery &&
-        _sort == _visibleCacheSort) {
+        _sort == _visibleCacheSort &&
+        _range == _visibleCacheRange) {
       return;
     }
 
     final q = _query.trim();
-    var list = store.liveBills;
+    // 区间先筛。统计条和列表共用同一个区间，否则会出现
+    // 「统计说 2026年12月 12 笔、列表却还是 30 行」这种对不上的状态。
+    var list = store.liveBills
+        .where((b) => _range.contains(LedgerStats.ledgerTimeOf(b)))
+        .toList();
     _queryNote = '';
+    _queryNoteShowsAll = false;
 
     if (q.isNotEmpty) {
       final query = BillQuery(q);
@@ -234,6 +312,12 @@ class AppController extends ChangeNotifier {
         // 金额一个都没命中时**不筛窄**：列表筛空之后「定位」就没法跳到最接近
         // 的那张了，改由工具条说明「没有 ¥66 的记录」（见 [queryNote]）。
         _queryNote = query.missHint;
+        _queryNoteShowsAll = true;
+      } else if (hits.isEmpty) {
+        // 文字查询没命中：列表就该空着（退回全量会把「查不到」掩盖成「有记录」），
+        // 但必须说清楚查的是什么，不然用户会以为记录丢了。
+        _queryNote = '没有名称或备注包含「${query.text}」的记录';
+        list = hits;
       } else {
         list = hits;
       }
@@ -279,6 +363,7 @@ class AppController extends ChangeNotifier {
     _visibleCacheRevision = rev;
     _visibleCacheQuery = _query;
     _visibleCacheSort = _sort;
+    _visibleCacheRange = _range;
     _visibleSumCache = sorted.fold(0, (s, b) => s + (b.amountCents ?? 0));
   }
 
@@ -289,10 +374,38 @@ class AppController extends ChangeNotifier {
   }
 
   /// 金额查询没命中时的提示（如「没有 ¥66 的记录」）；有命中或没查询时为空串。
+  ///
+  /// 文字查询没命中时这里是「没有名称或备注包含「xx」的记录」——两条路径
+  /// 都必须有说明，否则空列表和「记录丢失」在界面上长得一模一样。
   String get queryNote {
     _ensureVisible();
     return _queryNote;
   }
+
+  /// 当前区间内的统计（不受搜索框影响：统计条回答的是「这个月收了多少」）。
+  LedgerStats get rangeStats {
+    if (_rangeStatsRevision != store.revision || _rangeStatsRange != _range) {
+      _rangeStatsCache = LedgerStats.of(store.liveBills, _range);
+      _rangeStatsRevision = store.revision;
+      _rangeStatsRange = _range;
+    }
+    return _rangeStatsCache;
+  }
+
+  /// 切换统计/筛选区间。
+  void setRange(LedgerRange range) {
+    if (_range == range) return;
+    _range = range;
+    _notify();
+  }
+
+  /// 上一月 / 下一月（[delta] = ±1）。当前是「全部」时先跳到本月，再继续翻。
+  void stepRange(int delta) {
+    setRange(_range.isAll ? LedgerRange.current() : _range.step(delta));
+  }
+
+  /// 回到「全部」。
+  void showAllRange() => setRange(const LedgerRange.all());
 
   int get totalCount => store.count;
   int get totalSumCents => store.sumCents;
@@ -370,27 +483,88 @@ class AppController extends ChangeNotifier {
 
   // ---------------------------------------------------------------- 编辑
 
+  /// 最近一次可撤销操作的「修改前快照」。只保留最后一笔。
+  ///
+  /// 刻意不做多级 undo：账本没有历史版本，多级撤销会和同步的 LWW 合并、
+  /// 扫描的 `_stillOwned` 竞态缠在一起，很难说清「撤销三次」到底是什么。
+  /// 用户真正需要的只是「刚点错了，退回去」。
+  Bill? _undoBill;
+  bool get canUndo => _undoBill != null;
+
+  /// 记下修改前的快照；本来就是墓碑 / 不存在的记录不进入撤销。
+  void _rememberForUndo(Bill? before) {
+    _undoBill = (before == null || before.deleted) ? null : before;
+  }
+
   void setAmount(String id, int? cents, {String? note}) {
+    final before = store.byId(id);
     store.setAmount(id, cents, note: note);
+    _rememberForUndo(before);
     _notify();
     _persist();
     _scheduleAutoSync();
+    final cur = store.byId(id);
+    if (cur == null) return;
+    showToast(
+      cur.amountCents == null
+          ? '已撤回识别（下次扫描会重新尝试）'
+          : '已保存 ¥${cur.amountYuan}',
+      actionLabel: canUndo ? '撤销' : '',
+      onAction: undoLast,
+    );
   }
 
   void setNote(String id, String note) {
+    final before = store.byId(id);
     store.setNote(id, note);
+    _rememberForUndo(before);
     _notify();
     _persist();
     _scheduleAutoSync();
+    showToast('备注已保存', actionLabel: canUndo ? '撤销' : '', onAction: undoLast);
   }
 
   void removeBill(String id) {
+    final before = store.byId(id);
     store.remove(id);
+    _rememberForUndo(before);
     _notify();
     _persist();
     _scheduleAutoSync();
     // 顺手把这条记录的缩略图/原图副本清掉（不等下一次扫描）
     unawaited(_pruneMediaLater());
+    if (before != null) {
+      showToast(
+        '已删除「${before.name}」',
+        actionLabel: canUndo ? '撤销' : '',
+        onAction: undoLast,
+      );
+    }
+  }
+
+  /// 撤销上一次改金额 / 改备注 / 删除。
+  ///
+  /// 写回的是**修改前的整条记录**，所以连 `manual`/`confidence`/`note` 的语义
+  /// 也一起复原（不会把「自动识别」误留成「手动」）。必须 bump `updatedAt`：
+  /// 否则下次同步会被另一台设备上的旧值赢回来，撤销等于没做。
+  void undoLast() {
+    final prev = _undoBill;
+    if (prev == null) {
+      showToast('没有可撤销的操作');
+      return;
+    }
+    _undoBill = null;
+    final cur = store.byId(prev.id);
+    final undoingDelete = cur != null && cur.deleted;
+    store.put(prev.copyWith(updatedAt: DateTime.now().millisecondsSinceEpoch));
+    _notify();
+    _persist();
+    _scheduleAutoSync();
+    showToast(
+      undoingDelete
+          ? '已恢复「${prev.name}」：缩略图可能已被清理，重新扫描或同步后会补上'
+          : '已撤销上一次修改',
+    );
   }
 
   Future<void> _pruneMediaLater() async {
@@ -488,6 +662,8 @@ class AppController extends ChangeNotifier {
       return;
     }
     _cancelRequested = false;
+    // 扫描会改写账本：上一笔「撤销」快照这时已经过时，不能再拿来覆盖扫描结果
+    _undoBill = null;
     _scanning = true;
     _setBusy(true, force ? '重新识别全部…' : '正在识别金额…', 0);
     try {
@@ -507,6 +683,13 @@ class AppController extends ChangeNotifier {
         },
       );
       _lastScanMessage = result.message;
+      _lastScan = LastScanSummary(
+        total: result.total,
+        updated: result.updated,
+        unrecognized: result.failed,
+        loadFailed: result.loadFailed,
+        message: result.message,
+      );
       _setBusy(false, '', 0);
       _notify();
       // 用户亲手点的「扫描识别」一定要有回音（哪怕结果是「没变化」），
@@ -547,6 +730,8 @@ class AppController extends ChangeNotifier {
     }
     _cancelRequested = false;
     _refreshing = true;
+    // 刷新会重建文件、改写 path：上一笔撤销快照已经过时
+    _undoBill = null;
     _setBusy(true, '正在刷新日期…', 0);
     // 整段包在 try/finally 里：中间任何一步抛异常都不能把 _busy 留在 true
     // （那会让「扫描识别」按钮永久变灰、点了没反应）。
@@ -663,6 +848,8 @@ class AppController extends ChangeNotifier {
       return;
     }
     _syncQueued = false;
+    // 同步会把远端改动合并进来：上一笔撤销快照这时不能再用（会覆盖合并结果）
+    _undoBill = null;
     _setBusy(true, '同步中…', 0);
     try {
       final result = await sync.run(
@@ -701,6 +888,67 @@ class AppController extends ChangeNotifier {
     _autoSyncTimer = Timer(const Duration(seconds: 8), () {
       unawaited(runSync(silent: true));
     });
+  }
+
+  // ---------------------------------------------------------------- 备注候选
+
+  /// 编辑框里「最近用过的备注」：当前记录自带的排第一，其余按 `updatedAt` 倒序去重。
+  ///
+  /// 记录量在几百到几千条，遍历一次可以忽略；刻意不缓存，否则刚改完备注
+  /// 候选还停在旧值上。只取 [limit] 条，避免把编辑框撑成一面墙。
+  List<String> noteSuggestions(Bill bill, {int limit = 8}) {
+    final seen = <String>{};
+    final out = <String>[];
+    void add(String raw) {
+      if (out.length >= limit) return;
+      final note = raw.trim();
+      if (note.isEmpty) return;
+      if (seen.add(note)) out.add(note);
+    }
+
+    add(bill.note);
+    final rest = store.allIncludingDeleted
+        .where((b) => b.id != bill.id && b.note.trim().isNotEmpty)
+        .toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    for (final b in rest) {
+      add(b.note);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------- 导出（桌面）
+
+  /// 导出 CSV：落在 `<数据目录>/export/`，返回完整路径给界面展示/复制。
+  ///
+  /// 导出是**纯读**操作：不调用 `store.save()`、不清理 `thumbs/`/`media/`，
+  /// 唯一的写就是 `export/` 里的产物。
+  Future<ExportResult> exportCsv() async {
+    if (store.readOnly) {
+      return ExportResult.failure(
+        '只读模式：账本没读全，先按提示处理数据目录/数据文件后再导出',
+      );
+    }
+    final result = await LedgerExporter(
+      dirs,
+    ).exportCsv(store.allIncludingDeleted);
+    if (!result.ok) showToast(result.message);
+    return result;
+  }
+
+  /// 导出账本备份（`data.json` + 被引用的缩略图 + 清单），同样落在 `export/`。
+  Future<ExportResult> exportBackup() async {
+    if (store.readOnly) {
+      return ExportResult.failure(
+        '只读模式：账本没读全，先按提示处理数据目录/数据文件后再导出',
+      );
+    }
+    final result = await LedgerExporter(
+      dirs,
+    ).exportBackup(store.allIncludingDeleted);
+    if (!result.ok) showToast(result.message);
+    return result;
   }
 
   // ---------------------------------------------------------------- 诊断
@@ -779,7 +1027,14 @@ class AppController extends ChangeNotifier {
     showToast(_scanning ? '正在停止扫描…' : '正在停止…');
   }
 
-  void showToast(String message) {
+  /// 弹一条提示。[actionLabel] 非空且给了 [onAction] 时，SnackBar 上会带一个按钮
+  /// （目前只用于「撤销」）。不传动作的普通提示会把上一条动作清掉，
+  /// 避免界面复用一个已经过期的「撤销」按钮。
+  void showToast(
+    String message, {
+    String actionLabel = '',
+    VoidCallback? onAction,
+  }) {
     if (message.isEmpty) return;
     final now = DateTime.now();
     // 同一句话 4 秒内只弹一次：连点、自动同步重试时会连着弹一串一样的提示
@@ -789,6 +1044,8 @@ class AppController extends ChangeNotifier {
     _lastToast = message;
     _lastToastAt = now;
     _toast = message;
+    _toastActionLabel = actionLabel;
+    _toastAction = actionLabel.isNotEmpty ? onAction : null;
     _toastSeq++;
     _notify();
   }

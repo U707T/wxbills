@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -32,6 +33,10 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _showPass = false;
   bool _diagnosing = false;
   String _diagnosis = '';
+
+  /// 导出（桌面专属）：进行中标记 + 上一次导出的完整路径（toast 会消失，卡片里常驻）。
+  bool _exporting = false;
+  String _exportPath = '';
 
   /// 用户真的改过表单里的东西才在退出时落盘。
   bool _dirty = false;
@@ -168,6 +173,12 @@ class _SettingsPageState extends State<SettingsPage> {
                   _syncCard(cfg, narrow: narrow),
                   const SizedBox(height: 12),
                   _foldersCard(),
+                  // 导出功能本轮只做桌面：Android 要接 file_picker 的保存对话框，
+                  // 路径与权限模型完全不同，留到下一批（见修复报告「暂缓」）。
+                  if (!Platform.isAndroid) ...[
+                    const SizedBox(height: 12),
+                    _dataCard(),
+                  ],
                   if (WindowShell.isSupported) ...[
                     const SizedBox(height: 12),
                     _windowCard(),
@@ -549,6 +560,126 @@ class _SettingsPageState extends State<SettingsPage> {
       _diagnosing = false;
       _diagnosis = text;
     });
+  }
+
+  /// 导出 CSV / 账本备份（桌面专属，见 [AppController.exportCsv]）。
+  Future<void> _export({required bool backup}) async {
+    if (c.readOnly || c.busy || _exporting) return;
+    setState(() {
+      _exporting = true;
+      _exportPath = '';
+    });
+    final result = backup ? await c.exportBackup() : await c.exportCsv();
+    if (!mounted) return;
+    setState(() {
+      _exporting = false;
+      _exportPath = result.path;
+    });
+    if (!result.ok) {
+      c.showToast(result.message);
+      return;
+    }
+    // 成功时把路径也留一份「复制路径」动作：toast 会消失，路径不能跟着消失
+    c.showToast(
+      backup ? '已导出账本备份' : '已导出 CSV',
+      actionLabel: '复制路径',
+      onAction: () {
+        Clipboard.setData(ClipboardData(text: result.path));
+      },
+    );
+  }
+
+  /// 数据导出卡片（桌面）：CSV 对账 + 离线账本备份。
+  ///
+  /// 两项都是**纯读**操作：只往 `<数据目录>/export/` 写产物，
+  /// 不 save 账本、不清缩略图。只读模式 / 忙时禁用，避免导出半份数据。
+  Widget _dataCard() {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final enabled = !c.busy && !c.readOnly && !_exporting;
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.file_download_outlined, size: 18, color: Palette.green),
+              SizedBox(width: 8),
+              Text('数据导出',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'CSV 可以直接用 Excel 打开对账（含备注、是否手动、是否已删除）；'
+            '账本备份包含 data.json 与它引用的缩略图，换机/重装时用得上。'
+            '导出只读账本，不会改动任何数据。',
+            style: TextStyle(fontSize: 12, height: 1.55, color: Palette.textDim),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: ActionButton(
+                  icon: Icons.table_view_outlined,
+                  label: '导出 CSV',
+                  busy: _exporting,
+                  enabled: enabled,
+                  onPressed: () => _export(backup: false),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: ActionButton(
+                  icon: Icons.inventory_2_outlined,
+                  label: '账本备份',
+                  enabled: enabled,
+                  onPressed: () => _export(backup: true),
+                ),
+              ),
+            ],
+          ),
+          if (c.readOnly) ...[
+            const SizedBox(height: 8),
+            const Text(
+              '只读模式：账本没读全，导出已停用（避免导出一份空账本）。',
+              style: TextStyle(fontSize: 11.5, height: 1.5, color: Palette.amber),
+            ),
+          ],
+          const SizedBox(height: 4),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: c.dirs.exportDir.path));
+                c.showToast('导出目录路径已复制');
+              },
+              icon: const Icon(Icons.copy_all_outlined, size: 15),
+              label: const Text('复制导出目录路径', style: TextStyle(fontSize: 11.5)),
+              style: TextButton.styleFrom(
+                padding: EdgeInsets.zero,
+                minimumSize: const Size(0, 28),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+            ),
+          ),
+          if (_exportPath.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: dark ? const Color(0xFF262A2C) : const Color(0xFFF4F6F7),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: SelectableText(
+                _exportPath,
+                style: const TextStyle(fontSize: 11.5, height: 1.5),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
   }
 
   /// 窗口行为（只有 Windows 有）：记住几何 + 贴边隐藏。

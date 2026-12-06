@@ -41,13 +41,21 @@ class _WxBillsAppState extends State<WxBillsApp> {
     if (!mounted) return;
     if (c.toastSeq != _toastSeq && c.toast.isNotEmpty) {
       _toastSeq = c.toastSeq;
+      // 带动作的提示（撤销）多留 2 秒：3 秒内要读完一句中文再点「撤销」太赶
+      final hasAction = c.toastActionLabel.isNotEmpty && c.toastAction != null;
       // 只处理提示，不 setState：这一层没有依赖 controller 的界面，
       // 每来一次通知就整棵树重建一遍纯属浪费（列表自己会重建）。
       _messengerKey.currentState
         ?..hideCurrentSnackBar()
         ..showSnackBar(SnackBar(
           content: Text(c.toast),
-          duration: const Duration(seconds: 3),
+          duration: Duration(seconds: hasAction ? 5 : 3),
+          action: hasAction
+              ? SnackBarAction(
+                  label: c.toastActionLabel,
+                  onPressed: c.toastAction!,
+                )
+              : null,
         ));
     }
   }

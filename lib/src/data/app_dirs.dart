@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 /// <support>/cache/             扫描时的临时文件
 /// <support>/copy/<原名>.jpg    复制图片时交给剪贴板的文件（没有原图时用缩略图生成）
 /// <support>/media/<id>.<ext>   从同步下载的原图（完整尺寸，供复制 / 重识别）
+/// <support>/export/            「导出 CSV / 备份账本」的产物（用户可见，不自动清理）
 /// ```
 class AppDirs {
   AppDirs(this.root);
@@ -46,6 +47,12 @@ class AppDirs {
   /// 刻意不放进 thumbs：缩略图会被 `pruneThumbs` 按「有没有记录」清掉，
   /// 而原图体积大、重新下载代价高，清理策略要单独一套。
   Directory get mediaDir => Directory(p.join(root.path, 'media'));
+
+  /// 「导出 CSV / 备份账本」写到这里。
+  ///
+  /// 刻意不放进 `copy/`：那个目录会被复制图片的 7 天清理顺手删掉，
+  /// 而用户导出的对账文件不应该自己消失。也不放进 `cache/`：系统清理工具会动它。
+  Directory get exportDir => Directory(p.join(root.path, 'export'));
 
   Future<void> ensure() async {
     await root.create(recursive: true);

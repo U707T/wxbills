@@ -105,7 +105,7 @@ class BillTile extends StatelessWidget {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  _formatTime(bill.fileModified),
+                  _timeLine(bill),
                   style: TextStyle(
                     fontSize: 11,
                     color: dark ? Palette.darkTextDim : Palette.textDim,
@@ -194,6 +194,18 @@ class BillTile extends StatelessWidget {
     String two(int v) => v < 10 ? '0$v' : '$v';
     return '${d.year}-${two(d.month)}-${two(d.day)} '
         '${two(d.hour)}:${two(d.minute)}';
+  }
+
+  /// 时间那一行：宽模式在前面加「来源目录名 ·」（B3）。
+  ///
+  /// 导入多个相册后，同一张图来自哪个目录原来完全看不出来，核对时得点进编辑框
+  /// 看文件名。远端记录 / 目录已移除时 [BillStore.folderOf] 返回 null，省略目录名。
+  /// 窄模式（360px）只保留时间：加上目录名会把整行挤成省略号，得不偿失。
+  String _timeLine(Bill bill) {
+    final time = _formatTime(bill.fileModified);
+    if (compact) return time;
+    final folder = controller.store.folderOf(bill)?.name.trim() ?? '';
+    return folder.isEmpty ? time : '$folder · $time';
   }
 }
 
