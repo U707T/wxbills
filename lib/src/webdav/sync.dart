@@ -329,7 +329,10 @@ class SyncEngine {
           } on PreconditionFailedException {
             // 别人刚写过：重新下载 → 重新合并（最多 3 轮）
             if (attempt >= _maxAttempts) {
-              return SyncResult.failure('同步冲突：其他设备一直在修改，请稍后重试');
+              // 这条早退路径也必须落 `lastSyncOk=false`：界面上的「同步失败说明卡」
+              // 只看这个状态（见 AppController.syncFailed），漏记就会出现
+              // 「上次明明失败了，点同步却直接重试、看不到任何原因」。
+              return await _fail('同步冲突：其他设备一直在修改，请稍后重试');
             }
             continue;
           }
@@ -385,21 +388,25 @@ class SyncEngine {
         );
       }
     } on WebDavException catch (e) {
-      store.recordSync(
-        DateTime.now().millisecondsSinceEpoch,
-        '同步失败：${e.message}',
-        ok: false,
-      );
-      await store.save();
-      return SyncResult.failure(e.message);
+      return _fail(e.message);
     } catch (e) {
-      final msg = '同步失败：$e';
-      store.recordSync(DateTime.now().millisecondsSinceEpoch, msg, ok: false);
-      await store.save();
-      return SyncResult.failure(msg);
+      return _fail('同步失败：$e');
     } finally {
       client.close();
     }
+  }
+
+  /// 统一记录一次同步失败并返回失败结果。
+  ///
+  /// 所有 `SyncResult.failure` 出口都要经过这里：`lastSyncOk` 是界面判断
+  /// 「要不要弹失败说明卡」的唯一依据（见 `AppController.syncFailed` 与
+  /// `BillsPage._onSyncPressed`）。早退路径只 `return SyncResult.failure(...)`
+  /// 而不写 `recordSync`，就会保持上一次的成功状态，卡片永远不出现。
+  Future<SyncResult> _fail(String message) async {
+    final text = message.startsWith('同步失败') ? message : '同步失败：$message';
+    store.recordSync(DateTime.now().millisecondsSinceEpoch, text, ok: false);
+    await store.save();
+    return SyncResult.failure(message);
   }
 
   /// 测试连接 = **验证路径真的可用**：能读目录，不存在就建出来再读一次。

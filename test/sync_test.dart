@@ -239,6 +239,35 @@ void main() {
     await deleteTempDirectory(dirsA.root);
   });
 
+  test('ETag 冲突重试耗尽：落 lastSyncOk=false，失败说明卡不会静默', () async {
+    final (dirsA, a) = await newDevice('a');
+    a.setSync(cfgFor(server));
+    a.put(makeBill(id: 'c1', cents: 100, updatedAt: 1000));
+    await a.save();
+    expect((await SyncEngine(a).run()).ok, isTrue);
+    expect(a.sync.lastSyncOk, isTrue);
+
+    // 连续 3 次 PUT 都被「别的设备」抢先：3 轮重试全部耗尽必须放弃。
+    // 这条路径原来是直接 return SyncResult.failure(...)，没有 recordSync，
+    // 结果 lastSyncOk 还停在 true —— 界面上点同步不会弹失败说明卡。
+    server.forceConflictOnPut = 3;
+    a.put(makeBill(id: 'c2', cents: 300, updatedAt: 3000));
+    await a.save();
+    final r = await SyncEngine(a).run();
+
+    expect(r.ok, isFalse);
+    expect(r.message, contains('同步冲突'));
+    expect(
+      a.sync.lastSyncOk,
+      isFalse,
+      reason: '重试耗尽也是失败，必须写回 lastSyncOk=false，否则失败说明卡不出来',
+    );
+    expect(a.sync.lastSyncMessage, contains('同步冲突'));
+    expect(a.sync.lastSyncAt, greaterThan(0));
+
+    await deleteTempDirectory(dirsA.root);
+  });
+
   test('已是最新时不重复上传（避免无意义的写放大）', () async {
     final (dirsA, a) = await newDevice('a');
     a.setSync(cfgFor(server));
