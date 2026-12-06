@@ -758,6 +758,11 @@ class _AmountDialogState extends State<_AmountDialog> {
               style: amountStyle(context, size: 19),
               onSubmitted: (_) => _submit(),
             ),
+            const SizedBox(height: 6),
+            Text(
+              '清空金额 = 撤回这次识别，下次扫描会重新尝试（不是「手工确认为无金额」）。',
+              style: TextStyle(fontSize: 11, color: Palette.textDim),
+            ),
             const SizedBox(height: 12),
             TextField(
               controller: _note,

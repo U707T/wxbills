@@ -25,6 +25,7 @@ class DavEntry {
     required this.isDirectory,
     required this.size,
     this.etag = '',
+    this.lastModified = -1,
   });
 
   final String url;
@@ -36,6 +37,12 @@ class DavEntry {
 
   /// 服务器给出的 ETag（含引号原样保留），未知为空串。
   final String etag;
+
+  /// 最后修改时间（毫秒时间戳），服务器没给或解析失败为 -1。
+  ///
+  /// 清理远端孤儿图片时要靠它判断「够不够老」：另一台设备可能刚传完文件、
+  /// 还没写快照，立刻删就等于删它的新原图。
+  final int lastModified;
 
   @override
   String toString() => 'DavEntry($url, dir=$isDirectory, size=$size)';
@@ -418,6 +425,19 @@ class WebDavClient {
               ?.innerText
               .trim() ??
           '';
+      final lmEl = _firstOrNull(
+        resp.findAllElements('getlastmodified', namespace: '*'),
+      );
+      var lastModified = -1;
+      if (lmEl != null) {
+        try {
+          lastModified = HttpDate.parse(
+            lmEl.innerText.trim(),
+          ).millisecondsSinceEpoch;
+        } catch (_) {
+          // 有的服务器给的不是标准 HTTP 日期：当作「时间未知」，清理时会保守跳过
+        }
+      }
       final clean = url.replaceAll(RegExp(r'/+$'), '');
       out.add(
         DavEntry(
@@ -426,6 +446,7 @@ class WebDavClient {
           isDirectory: isDir,
           size: size,
           etag: etag,
+          lastModified: lastModified,
         ),
       );
     }

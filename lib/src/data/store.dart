@@ -481,14 +481,21 @@ class BillStore {
     _revision++;
   }
 
-  /// 手工改金额（打上 manual，之后重新扫描不再覆盖）。
+  /// 手工改金额。
+  ///
+  /// 填了金额 → 打上 `manual`，之后重新扫描不再覆盖。
+  /// 清空金额 → 这是「撤回这次识别」，语义上等于回到未识别，**不能**锁成 manual：
+  /// 以前统一 `manual: true`，用户想「清掉错识别、等下次扫描重认」时，这条记录
+  /// 会永久显示「手动」且扫描/重识别都不再处理它（`Scanner` 的重试条件是
+  /// `amountCents == null && !manual`），自动识别这条修复路径就断了。
   void setAmount(String id, int? cents, {String? note}) {
     final b = _bills[id];
     if (b == null) return;
+    final cleared = cents == null;
     _bills[id] = b.copyWith(
       amountCents: cents,
-      confidence: 1,
-      manual: true,
+      confidence: cleared ? 0 : 1,
+      manual: !cleared,
       note: note,
       updatedAt: DateTime.now().millisecondsSinceEpoch,
     );

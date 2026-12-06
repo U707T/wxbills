@@ -33,6 +33,18 @@ class TestDavServer {
   int putCount(String path) => putCounts[path] ?? 0;
   int getCount(String path) => getCounts[path] ?? 0;
 
+  /// 客户端请求顺序（`METHOD path`），用于验证「缩略图必须在快照之前上传」这类顺序。
+  final List<String> requestLog = [];
+
+  /// 这些路径前缀的 PROPFIND 返回 500：模拟「远端目录读不出来」，
+  /// 验证孤儿清理不会把「列不出来」当成「都没有引用」。
+  final List<String> failListPrefixes = [];
+
+  /// 置为 true 时 PROPFIND 的 getlastmodified 返回「刚刚」。
+  /// 清理远端孤儿文件时有年龄保护（避免误删另一台设备刚上传、快照还没写上的文件），
+  /// 用它验证「太新的孤儿文件这一轮不删」。
+  bool freshLastModified = false;
+
   /// 让服务端像坚果云 / 部分 Nextcloud 那样返回弱 ETag（`W/"..."`）。
   /// 客户端必须按强校验发 If-Match，否则永远 412。
   bool weakEtags = false;
@@ -117,6 +129,7 @@ class TestDavServer {
     }
 
     final path = _normalize(request.uri.path);
+    requestLog.add('$method $path');
     try {
       switch (method) {
         case 'PROPFIND':
@@ -149,6 +162,11 @@ class TestDavServer {
   }
 
   Future<void> _propfind(HttpRequest request, String path) async {
+    if (failListPrefixes.any((prefix) => path.startsWith(prefix))) {
+      request.response.statusCode = 500;
+      await request.response.close();
+      return;
+    }
     final depth = request.headers.value('depth') ?? '0';
     final key = files.containsKey(path) || path.endsWith('/') ? path : path;
     if (!files.containsKey(key)) {
@@ -192,7 +210,7 @@ class TestDavServer {
         if (etag != null) sb.write('<D:getetag>${_emit(etag)}</D:getetag>');
       }
       sb.write(
-        '<D:getlastmodified>Mon, 19 Oct 2026 04:00:00 GMT</D:getlastmodified>',
+        '<D:getlastmodified>${freshLastModified ? HttpDate.format(DateTime.now()) : 'Mon, 19 Oct 2026 04:00:00 GMT'}</D:getlastmodified>',
       );
       sb.write(
         '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>',

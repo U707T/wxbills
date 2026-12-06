@@ -309,6 +309,37 @@ void main() {
     await cleanup(tester, tmp);
   });
 
+  testWidgets('设置页填 http:// 时提示明文传输与 Android 限制', (tester) async {
+    final (tmp, controller) = await buildController(tester);
+    await tester.pumpWidget(WxBillsApp(controller: controller));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.settings_outlined));
+    await tester.pumpAndSettle();
+
+    // 设置页第一个输入框就是服务器地址
+    await tester.enterText(
+      find.byType(TextField).first,
+      'http://192.168.1.5:5005/dav',
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('明文传输'),
+      findsOneWidget,
+      reason: 'http:// 必须提示明文风险，否则用户不知道连不上可能是系统禁止明文',
+    );
+
+    // 改成 https 后提示消失
+    await tester.enterText(
+      find.byType(TextField).first,
+      'https://dav.example.com/dav',
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('明文传输'), findsNothing);
+
+    await cleanup(tester, tmp);
+  });
+
   testWidgets('设置页（Windows）显示窗口开关，关掉贴边隐藏会写回 runner', (tester) async {
     final (tmp, controller) = await buildController(tester);
 

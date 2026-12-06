@@ -360,7 +360,7 @@ class MainActivity : FlutterActivity() {
                 when {
                     findMediaIdByPath(realPath(uri)) != null -> "按路径找到"
                     findMediaId(name) != null -> "按文件名找到"
-                    else -> "查不到（可能缺 READ_MEDIA_IMAGES）"
+                    else -> "查不到或同名多条（可能缺 READ_MEDIA_IMAGES）"
                 }
             )
             append("; 真实路径=").append(realPath(uri) ?: "拿不到")
@@ -559,15 +559,32 @@ class MainActivity : FlutterActivity() {
         }.getOrNull()
     }
 
+    /**
+     * 按显示名回退定位媒体库记录。
+     *
+     * 只在**全库唯一**时返回；同名多条时返回 null：截图工具会复用文件名、不同相册
+     * 各有一份，猜一条去改 DATE_ADDED/DATE_MODIFIED 会静默改到别的目录里的另一张图，
+     * 而 `dateAdded >= now-3` 校验仍然通过，用户看不出改错了。宁可让上层报失败并
+     * 给出诊断，也不改错对象。调用方都是「路径优先、名字兜底」，名字不唯一时
+     * 会退到重建新图（新 _ID，不改任何已有记录）。
+     */
     private fun findMediaId(name: String?): Long? {
         if (name.isNullOrBlank()) return null
         return runCatching {
+            val ids = mutableListOf<Long>()
             contentResolver.query(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 arrayOf(MediaStore.MediaColumns._ID),
                 "${MediaStore.MediaColumns.DISPLAY_NAME} = ?", arrayOf(name),
                 "${MediaStore.MediaColumns._ID} DESC"
-            )?.use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    ids.add(c.getLong(0))
+                    // 已经不止一条：不需要继续数，返回 null 让调用方走安全路径
+                    if (ids.size > 1) break
+                }
+            }
+            if (ids.size == 1) ids.single() else null
         }.getOrNull()
     }
 

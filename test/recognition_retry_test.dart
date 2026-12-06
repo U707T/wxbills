@@ -136,4 +136,28 @@ void main() {
 
     await deleteTempDirectory(tmp);
   });
+
+  test('清空金额 = 撤回识别：不锁成「手动」，下一次扫描会重新识别', () async {
+    final (tmp, dirs, store) = await setup();
+    final src = FlakySource(['/album/a.png']);
+    final scanner = Scanner(store: store, source: src, dirs: dirs);
+    await scanner.scanAll(retryUnrecognized: true);
+
+    final id = store.bills.first.id;
+    store.setAmount(id, 2450, note: '客户确认');
+    // 用户在编辑框里清空金额：语义是「撤回这次识别、回到未识别」，
+    // 不是「手工确认为无金额」。它不能把记录锁成 manual，否则扫描永远不再处理它。
+    store.setAmount(id, null);
+    final cleared = store.byId(id)!;
+    expect(cleared.amountCents, isNull);
+    expect(cleared.manual, isFalse, reason: '清空金额不能锁成「手动」');
+    expect(cleared.confidence, 0);
+
+    // 下一次扫描应该重新走识别流程（retried 计数就是这条记录）
+    src.readable = true;
+    final again = await scanner.scanAll(retryUnrecognized: true);
+    expect(again.retried, 1, reason: '清空后应允许自动重新识别');
+
+    await deleteTempDirectory(tmp);
+  });
 }

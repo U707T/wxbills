@@ -276,6 +276,23 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
             ),
           ),
+          // 明文 http 不是错误配置（局域网 NAS 常见），但必须说清两件事：
+          // 账号密码/账本会明文过网；部分 Android 版本默认禁止明文 HTTP，
+          // 那时连不上并不是地址填错了。这样用户不必靠猜错误文案排错。
+          if (_url.text.trim().toLowerCase().startsWith('http://'))
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                'http:// 是明文传输（账号密码与账本不加密），仅建议在可信局域网里'
+                '对自建 NAS 使用；部分 Android 版本禁止明文 HTTP，连不上时优先改用 '
+                'https://（自签证书可打开下面的「允许不受信任的证书」）。',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  height: 1.5,
+                  color: Palette.amber,
+                ),
+              ),
+            ),
           const SizedBox(height: 10),
           // 窄窗口里并排两个输入框各只剩 ~140px，「密码 / 应用密码」这种长标签
           // 会被挤掉半个字，所以窄的时候竖着排。

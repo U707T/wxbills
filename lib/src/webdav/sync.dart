@@ -58,6 +58,23 @@ class SyncResult {
   String toString() => message;
 }
 
+/// 一轮原图同步的结果（[remote]/[listed] 供收尾清理远端孤儿文件用）。
+typedef _PhotoSync = ({
+  int up,
+  int down,
+  int skipped,
+  Map<String, DavEntry> remote,
+  bool listed,
+});
+
+/// 一轮缩略图同步的结果。
+typedef _ThumbSync = ({
+  int up,
+  int down,
+  Map<String, DavEntry> remote,
+  bool listed,
+});
+
 /// WebDAV 同步引擎。
 ///
 /// ## 远端布局
@@ -223,7 +240,16 @@ class SyncEngine {
         // 真实文件，否则另一台设备会照着名字去下载一个还不存在的东西。
         final photos = await _syncPhotos(client, onProgress);
 
-        // ---------------------------------------------------------- 3. 上传合并结果
+        // ---------------------------------------------------------- 3. 缩略图
+        // 缩略图也要排在快照上传**之前**：快照一旦写上去，另一台设备立刻会照着
+        // `thumb` 名字来下载；此时远端还没有文件就只能显示占位图，要等下一轮补。
+        final thumbStats = await _syncThumbs(
+          client,
+          remoteBills,
+          onProgress,
+        );
+
+        // ---------------------------------------------------------- 4. 上传合并结果
         onProgress?.call(SyncProgress('上传合并结果…', 0, 1));
         // 用落盘后的**最新**记录编码：上面那步可能刚给若干条补上了 `photo`。
         final latest = store.allIncludingDeleted;
@@ -309,24 +335,30 @@ class SyncEngine {
           }
         }
 
-        // ---------------------------------------------------------- 4. 缩略图
-        final thumbStats = await _syncThumbs(
+        // ---------------------------------------------------------- 5. 远端孤儿文件
+        // photos/、thumbs/ 只增不减最终会把网盘配额吃光：记录删掉后快照不再引用
+        // 文件，远端文件却永远留着。这里在本轮成功写回快照之后，用「成功列出的远端
+        // 清单 − 仍被引用的文件名」做差集清理（有年龄保护，见 [_pruneRemoteOrphans]）。
+        final orphansRemoved = await _pruneRemoteOrphans(
           client,
-          store.liveBills,
-          onProgress,
+          photos: photos.remote,
+          photosListed: photos.listed,
+          thumbs: thumbStats.remote,
+          thumbsListed: thumbStats.listed,
         );
 
         final now = DateTime.now().millisecondsSinceEpoch;
         final summary = _summary(
           pushed,
           pulled,
-          thumbStats.$1,
-          thumbStats.$2,
+          thumbStats.up,
+          thumbStats.down,
           thumbsDirFlat: thumbsAreFlat,
           photosUp: photos.up,
           photosDown: photos.down,
           photosSkipped: photos.skipped,
           photosDirFlat: photosAreFlat,
+          orphansRemoved: orphansRemoved,
           warning: _mediaWarning,
           etagUnsafe:
               remote.bytes != null &&
@@ -344,8 +376,8 @@ class SyncEngine {
           message: summary,
           pushed: pushed,
           pulled: pulled,
-          thumbsUp: thumbStats.$1,
-          thumbsDown: thumbStats.$2,
+          thumbsUp: thumbStats.up,
+          thumbsDown: thumbStats.down,
           photosUp: photos.up,
           photosDown: photos.down,
           photosSkipped: photos.skipped,
@@ -495,32 +527,45 @@ class SyncEngine {
 
   static const String _flatPhotoPrefix = 'photo_';
 
-  /// 上传 / 下载原图，返回（上传数, 下载数, 跳过数）。
+  /// 上传 / 下载原图，返回（上传数, 下载数, 跳过数）+ 本轮远端目录清单。
   ///
   /// 为什么要传原图：缩略图只有 256px，粘到聊天窗口里是糊的，也没法拿去重新识别；
   /// 而记录里的 `path` 是**设备私有**的（Android 是 content://，桌面是另一台机器
   /// 的路径），跨设备没有意义。所以原图必须单独传一份，另一台设备下回来才算真同步。
-  Future<({int up, int down, int skipped})> _syncPhotos(
+  ///
+  /// [remote] / [listed] 供同步收尾清理远端孤儿文件用：只有本轮真的列成功过，
+  /// 才敢把「清单里没有」之外的文件当孤儿删掉。
+  Future<_PhotoSync> _syncPhotos(
     WebDavClient client,
     void Function(SyncProgress)? onProgress,
   ) async {
     final bills = store.liveBills;
-    if (bills.isEmpty) return (up: 0, down: 0, skipped: 0);
-
     final base = '${client.root}/$photosDirName';
     final remote = <String, DavEntry>{};
     var flat = false;
+    var listed = false;
     try {
       for (final e in await client.list('$base/')) {
         if (!e.isDirectory) remote[e.name] = e;
       }
+      listed = true;
     } on WebDavException catch (e) {
       if (e.status != 404) {
         // 关键：不能把「列不出来」当成「远端是空的」——那会让每条记录都判定成
         // 「远端没有 → 需要上传」，几百 MB 原图白传一遍，还可能全部写失败。
         _mediaWarning =
             '远端 $photosDirName 目录读取失败（${e.status ?? '网络错误'}），本轮跳过原图同步';
-        return (up: 0, down: 0, skipped: 0);
+        return (
+          up: 0,
+          down: 0,
+          skipped: 0,
+          remote: remote,
+          listed: false,
+        );
+      }
+      if (bills.isEmpty) {
+        // 目录还不存在、也没有要同步的原图：不建空目录，也没有孤儿可清。
+        return (up: 0, down: 0, skipped: 0, remote: remote, listed: true);
       }
       // 目录还不存在：建一次；建不出来就退化（和缩略图同一套兜底）。
       var created = true;
@@ -539,10 +584,19 @@ class SyncEngine {
               remote[e.name.substring(_flatPhotoPrefix.length)] = e;
             }
           }
+          listed = true;
         } on WebDavException {
           _mediaWarning = '远端目录列不出来，本轮跳过原图同步';
-          return (up: 0, down: 0, skipped: 0);
+          return (
+            up: 0,
+            down: 0,
+            skipped: 0,
+            remote: remote,
+            listed: false,
+          );
         }
+      } else {
+        listed = true;
       }
     }
 
@@ -604,7 +658,13 @@ class SyncEngine {
         // 单张失败不影响整体
       }
     }
-    return (up: up, down: down, skipped: skipped);
+    return (
+      up: up,
+      down: down,
+      skipped: skipped,
+      remote: remote,
+      listed: listed,
+    );
   }
 
   /// 给记录补上原图文件名。
@@ -658,7 +718,6 @@ class SyncEngine {
 
   // ---------------------------------------------------------------- 缩略图
 
-  /// 返回（上传数, 下载数）。
   /// 这个网盘不允许建子目录（坚果云就是这样）：缩略图退化到与快照同目录，
   /// 文件名加 `thumb_` 前缀。每轮同步重新判断一次，不落盘。
   bool thumbsAreFlat = false;
@@ -666,27 +725,39 @@ class SyncEngine {
   /// 退化模式下的文件名前缀。
   static const String _flatPrefix = 'thumb_';
 
-  Future<(int, int)> _syncThumbs(
+  /// 同步缩略图，返回（上传数, 下载数）+ 本轮远端目录清单。
+  ///
+  /// 冲突方向（远端有 + 本地也有 + 长度不同）按**记录更新时间**裁决：
+  ///  * 本机记录比远端新（刚重扫/重识别过）→ 上传本地缩略图，否则远端旧图会把
+  ///    新图盖掉，而且覆盖后长度一致、`_ensureThumb` 不会再重建，列表长期显示旧图；
+  ///  * 否则以远端为准下载：缩略图是原图的派生物，两端生成器不同（Android 系统
+  ///    缩略图 / Windows image 包 q82）长度天然不等，一律上传会让两台机器每轮
+  ///    互相覆盖，永远收敛不了。
+  Future<_ThumbSync> _syncThumbs(
     WebDavClient client,
-    List<Bill> bills,
+    Map<String, Bill> remoteBills,
     void Function(SyncProgress)? onProgress,
   ) async {
-    final withThumb = bills.where((b) => b.thumb.isNotEmpty).toList();
-    if (withThumb.isEmpty) return (0, 0);
-
+    final withThumb = store.liveBills.where((b) => b.thumb.isNotEmpty).toList();
     final base = '${client.root}/$thumbsDirName';
     final remote = <String, DavEntry>{};
     var flat = false;
+    var listed = false;
     try {
       for (final e in await client.list('$base/')) {
         if (!e.isDirectory) remote[e.name] = e;
       }
+      listed = true;
     } on WebDavException catch (e) {
       if (e.status != 404) {
         _mediaWarning =
             '远端 $thumbsDirName 目录读取失败'
             '（${e.status ?? '网络错误'}），本轮跳过缩略图同步';
-        return (0, 0);
+        return (up: 0, down: 0, remote: remote, listed: false);
+      }
+      if (withThumb.isEmpty) {
+        // 目录不存在、也没有缩略图要同步：不建空目录，也没有孤儿可清。
+        return (up: 0, down: 0, remote: remote, listed: true);
       }
       // 目录还不存在：建一次。建不出来就退化——有些网盘（坚果云）
       // 允许直接写文件，但 MKCOL 被拒；此时把缩略图放到快照同目录，
@@ -707,10 +778,13 @@ class SyncEngine {
               remote[e.name.substring(_flatPrefix.length)] = e;
             }
           }
+          listed = true;
         } on WebDavException {
           _mediaWarning = '远端目录列不出来，本轮跳过缩略图同步';
-          return (0, 0);
+          return (up: 0, down: 0, remote: remote, listed: false);
         }
+      } else {
+        listed = true;
       }
     }
 
@@ -737,12 +811,7 @@ class SyncEngine {
           // 单张失败不影响整体
         }
       } else if (remoteEntry == null) {
-        // 远端没有 → 补传。
-        //
-        // 反向（远端有、本地也有但内容不同）**不再上传**，改为以远端为准下载：
-        // 缩略图是原图的派生物，两端生成器不同（Android 系统缩略图 / Windows
-        // image 包 q82）长度天然不等。以前「长度不同就覆盖」会让两台机器每轮
-        // 都把全部缩略图互相覆盖一遍，永远收敛不了。现在每对文件最多同步一次。
+        // 远端没有 → 补传（两端长度不可能一致，只能上传）。
         final local = await store.readThumb(b.thumb);
         if (local == null) continue;
         final target = flat
@@ -755,7 +824,26 @@ class SyncEngine {
           // 忽略单张失败
         }
       } else if (remoteEntry.size >= 0 && remoteEntry.size != localLength) {
-        // 远端版本不同：拉回来覆盖本地，一轮之后两边一致。
+        // 两边长度不同：谁新听谁的（见函数注释）。
+        // 远端快照里没有这条记录（远端文件是上一轮上传中断留下的孤儿）时，
+        // 本机记录才是唯一权威版本：上传本机缩略图，别拿孤儿文件盖掉它。
+        final remoteBill = remoteBills[b.id];
+        final localNewer =
+            remoteBill == null || b.updatedAt > remoteBill.updatedAt;
+        if (localNewer) {
+          final local = await store.readThumb(b.thumb);
+          if (local == null) continue;
+          final target = flat
+              ? '${client.root}/$_flatPrefix${WebDavClient.encodeSegment(b.thumb)}'
+              : '$base/${WebDavClient.encodeSegment(b.thumb)}';
+          try {
+            await client.put(target, local, contentType: 'image/jpeg');
+            up++;
+          } on WebDavException {
+            // 忽略单张失败
+          }
+          continue;
+        }
         try {
           final got = await client.get(remoteEntry.url);
           final bytes = got.bytes;
@@ -768,7 +856,77 @@ class SyncEngine {
         }
       }
     }
-    return (up, down);
+    return (up: up, down: down, remote: remote, listed: listed);
+  }
+
+  // ---------------------------------------------------------------- 远端孤儿
+
+  /// 本轮最多删几个远端孤儿文件（慢变量清理，不追求一轮清空）。
+  static const int maxOrphansPerRound = 20;
+
+  /// 孤儿文件至少「这么老」才删。
+  ///
+  /// 另一台设备可能刚上传完文件、快照还没写上来，此时在本机看它就是个「没人引用
+  /// 的文件」；立刻删会把它的新原图/缩略图误删。服务器不给修改时间时一律不删。
+  static const int orphanMinAgeMs = 24 * 3600 * 1000;
+
+  /// 清理远端 `photos/`、`thumbs/` 里已经没有任何记录引用的文件。
+  ///
+  /// 删除记录（或改名重建、跨设备重复后删掉的那条）只会让快照不再引用文件，
+  /// 远端文件此前从不删除，会慢慢吃掉网盘配额。这里做差集清理，三条安全前提
+  /// 缺一不删：
+  ///  1. 对应目录本轮**列举成功**（列不出来时不能把「没看到」当成「都是孤儿」）；
+  ///  2. 文件够老（[orphanMinAgeMs]），服务器没给修改时间就不删；
+  ///  3. 每轮总量上限 [maxOrphansPerRound]，单张失败静默，下一轮重试。
+  Future<int> _pruneRemoteOrphans(
+    WebDavClient client, {
+    required Map<String, DavEntry> photos,
+    required bool photosListed,
+    required Map<String, DavEntry> thumbs,
+    required bool thumbsListed,
+  }) async {
+    final live = store.liveBills;
+    // 引用集合与上传时算文件名的方式保持一致：
+    //  * 原图：优先记录里的 photo；还没回写 photo 的按 id+扩展名推导，
+    //    否则「刚上传成功但记录还没补名字」的文件会被当成孤儿删掉；
+    //  * 缩略图：记录里的 thumb。
+    final keepPhotos = <String>{
+      for (final b in live)
+        if (b.photo.isNotEmpty) b.photo else photoNameFor(b),
+    };
+    final keepThumbs = <String>{
+      for (final b in live)
+        if (b.thumb.isNotEmpty) b.thumb,
+    };
+    final cutoff = DateTime.now().millisecondsSinceEpoch - orphanMinAgeMs;
+    var removed = 0;
+
+    Future<void> sweep(
+      Map<String, DavEntry> remote,
+      Set<String> keep,
+    ) async {
+      for (final entry in remote.entries) {
+        if (removed >= maxOrphansPerRound) return;
+        if (keep.contains(entry.key)) continue;
+        // 时间未知 / 太新：这一轮不动它（宁可留一轮，也不误删别人刚传的文件）。
+        if (entry.value.lastModified < 0 ||
+            entry.value.lastModified > cutoff) {
+          continue;
+        }
+        try {
+          await client.delete(entry.value.url);
+          removed++;
+        } on WebDavException {
+          // 单个删不掉不影响整轮，下一轮再试
+        }
+      }
+    }
+
+    if (photosListed) await sweep(photos, keepPhotos);
+    if (thumbsListed && removed < maxOrphansPerRound) {
+      await sweep(thumbs, keepThumbs);
+    }
+    return removed;
   }
 
   // ---------------------------------------------------------------- 快照编解码
@@ -859,6 +1017,7 @@ class SyncEngine {
     int photosDown = 0,
     int photosSkipped = 0,
     bool photosDirFlat = false,
+    int orphansRemoved = 0,
     String warning = '',
     bool etagUnsafe = false,
   }) {
@@ -875,6 +1034,7 @@ class SyncEngine {
         '${maxPhotoBytes >> 20}MB，未同步',
       );
     }
+    if (orphansRemoved > 0) parts.add('清理远端孤儿文件 $orphansRemoved 张');
     if (thumbsDirFlat) parts.add('缩略图与记录同目录（该网盘不能建子目录）');
     if (photosDirFlat && (photosUp > 0 || photosDown > 0)) {
       parts.add('原图与记录同目录（该网盘不能建子目录）');
