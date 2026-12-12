@@ -424,8 +424,11 @@ class AppController extends ChangeNotifier {
 
   /// 跳到第一个匹配项：返回目标 id（界面负责滚动 + 闪烁）。
   ///
-  /// 金额语义与筛选完全一致（都走 [BillQuery]）：先找金额完全相同的，
-  /// 没有就取列表里最接近的——「输入 66，跳到 ¥66.5」靠的就是这一步。
+  /// 金额语义与筛选**共用一份**（[BillQuery.matches]）：输入 `66` 时列表里筛出来的
+  /// 是 ¥66 ~ ¥66.99 这一档，定位就必须把这一档里的每一行都算命中。
+  /// 以前用「金额等于区间下界」判断，¥66.5 永远匹配不到，于是列表只有一行却提示
+  /// 「没有 ¥66 的记录，已跳到最接近的 ¥66.5」——自己跟自己矛盾。
+  /// 只有整份可见列表**一行都没命中**时才走「最接近 + 说明」。
   String? locateByAmount(String text) {
     final query = BillQuery(text);
     if (query.isEmpty) {
@@ -442,7 +445,7 @@ class AppController extends ChangeNotifier {
       showToast('列表是空的');
       return null;
     }
-    var hit = list.indexWhere((b) => b.amountCents == target);
+    var hit = list.indexWhere(query.matches);
     if (hit < 0) {
       var bestDiff = 1 << 62;
       var bestIdx = -1;
