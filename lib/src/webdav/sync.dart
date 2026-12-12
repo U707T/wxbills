@@ -623,13 +623,19 @@ class SyncEngine {
         // 远端已有：把名字补进记录（另一台设备先传过、或老记录首次同步），
         // 本机没有副本就下载一份——复制时拿到的就是**原图**而不是缩略图。
         if (b.photo != name) _markPhoto(b.id, name);
-        if (localLength != null) continue;
         // 本机已经有这张原图、只是它不在 `media/` 里（就是记录自己的 `path`）：
         // 那一份正是**本机上传上去的**，不必再下载一份放 media/。以前只查 media/，
         // 于是上传原图的设备下一轮会把自己传的原图下回来，而 pruneMedia 以
         // 「记录引用了 photo」为保留清单 → 副本永不回收，每台设备常驻两份原图
         // （几百张时是几百 MB），汇总里还白报「下载原图 N 张」。
-        if (await _hasLocalOriginal(b, remoteEntry.size)) continue;
+        //
+        // 历史版本已经下过的那份副本也在这里一并删掉（记录的本机原图不在时，
+        // 下一轮 `_hasLocalOriginal` 为 false，会走正常下载路径自愈）。
+        if (await _hasLocalOriginal(b, remoteEntry.size)) {
+          await store.deleteMedia(name);
+          continue;
+        }
+        if (localLength != null) continue;
         try {
           final got = await client.get(remoteEntry.url, limit: maxPhotoBytes);
           final bytes = got.bytes;

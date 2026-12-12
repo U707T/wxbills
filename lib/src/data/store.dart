@@ -646,6 +646,20 @@ class BillStore {
     await tmp.rename(f.path);
   }
 
+  /// 删掉 `media/` 里的这份同步原图副本（记录自己已有本机原图时用它回收空间）。
+  ///
+  /// 只动 `<support>/media/` 这份**副本**，记录的本机原图（`path`）永远不碰；
+  /// 与 [pruneMedia] 一样受只读护栏约束。
+  Future<void> deleteMedia(String name) async {
+    if (_readOnly || name.isEmpty) return;
+    try {
+      final f = dirs.mediaFile(name);
+      if (await f.exists()) await f.delete();
+    } catch (_) {
+      // 删不掉就算了：最坏是多占一份空间，下次同步/扫描还会再试。
+    }
+  }
+
   /// 清掉没有对应记录（或记录已删）的同步原图。
   ///
   /// 只动 `<support>/media/` 这份**副本**：记录里的本机原图（`path`）永远不碰。
