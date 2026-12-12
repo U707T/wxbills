@@ -21,10 +21,20 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
 
+    <!--
+      关掉系统自动备份（allowBackup=false）：
+      `data.json` 里有**明文**的 WebDAV 口令（`lib/src/data/store.dart` 的 `sync.pass`），
+      账本与缩略图也都在同一个应用私有目录里。Android 默认 allowBackup=true，
+      这些会被系统 Auto Backup 上传到用户的 Google Drive 备份空间 —— 等于把网盘口令
+      带出了本机、带进了另一家云，与 README「只写到你自己的网盘」不一致。
+      这里直接关掉：本应用是本地优先 + 自带 WebDAV 同步，不需要系统备份；
+      换机请用「数据导出 → 账本备份」或 WebDAV。
+    -->
     <application
         android:label="收款单管理"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"
