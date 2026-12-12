@@ -3,6 +3,7 @@ package com.wxtool.wxbills
 import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -13,6 +14,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -38,6 +40,12 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
 
     private val bg = Executors.newCachedThreadPool()
+
+    /** 等着「READ_MEDIA_IMAGES 权限结果」再跑的那几次刷新（每次调用只回一次结果）。 */
+    private val pendingRefresh = ArrayDeque<() -> Unit>()
+
+    /** 这一进程内是否已经问过 READ_MEDIA_IMAGES（拒绝后不再重复弹框）。 */
+    private var readMediaImagesAsked = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -175,50 +183,106 @@ class MainActivity : FlutterActivity() {
             result.error("bad_args", "缺少 uri", null)
             return
         }
-        // Android 13+ 首次刷新前先把 READ_MEDIA_IMAGES 要到手（不阻塞本次刷新）：
-        // 没有它，路线 0/A 在这类机型上默认不可达，只剩「重建新图」这一条路。
-        requestReadMediaImages()
-        bg.execute {
-            val outcome = try {
-                refresh(uri, tree)
-            } catch (e: Throwable) {
-                mapOf<String, Any?>(
-                    "ok" to false,
-                    "message" to ("刷新失败：" + (e.message ?: e.javaClass.simpleName)),
-                    "diagnosis" to (e.stackTraceToString().take(1200)),
-                )
+        // 真正干活的那一段：后台跑 refresh()，回到 UI 线程再回结果。
+        val doRefresh: () -> Unit = {
+            bg.execute {
+                val outcome = try {
+                    refresh(uri, tree)
+                } catch (e: Throwable) {
+                    mapOf<String, Any?>(
+                        "ok" to false,
+                        "message" to ("刷新失败：" + (e.message ?: e.javaClass.simpleName)),
+                        "diagnosis" to (e.stackTraceToString().take(1200)),
+                    )
+                }
+                post {
+                    // 三条路线全失败且缺「所有文件访问权限」时，直接把设置页顶出来：
+                    // 这句提示以前只有文字，用户不知道去哪开（见 refresh 的返回）。
+                    if (outcome["needAllFiles"] == true) openAllFilesSettings()
+                    result.success(outcome)
+                }
             }
-            post { result.success(outcome) }
+        }
+        // Android 13+ 还没授予 READ_MEDIA_IMAGES：先弹一次系统权限框，等结果回来再刷新，
+        // 这样授予后这一次刷新就能走路线 A（不用点第二次）。
+        // 只问一次：拒绝之后不再重复弹（否则每次刷新都顶一个对话框），
+        // 拒绝时照样跑刷新，走原有的 B/B2 退化路线。
+        if (!readMediaImagesAsked && needsReadMediaImages()) {
+            readMediaImagesAsked = true
+            if (requestReadMediaImages()) {
+                pendingRefresh.addLast(doRefresh)
+                return
+            }
+            // 连弹框都没发出去（个别机型 / MDM 拦截）：直接跑，别把这次结果吞掉。
+        }
+        doRefresh()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_READ_MEDIA_IMAGES) return
+        // 不论授予还是拒绝，都把「等着这次权限结果」的刷新跑掉：每条 MethodChannel
+        // 调用只会被回一次，不会重复 success。
+        while (pendingRefresh.isNotEmpty()) {
+            pendingRefresh.removeFirst().invoke()
         }
     }
 
     private fun post(block: () -> Unit) = runOnUiThread(block)
 
     /**
-     * 尽力而为地请求 `READ_MEDIA_IMAGES`（Android 13+）。
+     * `READ_MEDIA_IMAGES` 还没授予、且系统版本要求运行时申请。
      *
      * 这个权限在 Android 13 起是**运行时权限**：只写进 manifest 不等于已授予。
-     * 不请求的话路线 A（直接改 MediaStore 的 date_added）永远查不到别的应用创建的
+     * 不申请的话路线 A（直接改 MediaStore 的 date_added）永远查不到别的应用创建的
      * 截图，`refresh()` 只能一路退化到 B / B2「重建新图 + 删原图」——文件身份变了、
-     * 还多一次写盘。这里只请求，不改流程：`refresh()` 里所有用到 MediaStore 的地方
-     * 本来就 `runCatching` 兜底 + 三级退化，未授予时行为与以前完全一致，
-     * 授予后从下一次刷新开始生效。
-     *
-     * 全文件访问权限（MANAGE_EXTERNAL_STORAGE）没有运行时弹窗，只能在系统设置里开，
-     * 代码侧只读 `Environment.isExternalStorageManager()` 判断，不做跳转。
+     * 还多一次写盘。
      */
-    private fun requestReadMediaImages() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        post {
-            val granted = checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) ==
-                PackageManager.PERMISSION_GRANTED
-            if (granted) return@post
-            runCatching {
-                requestPermissions(
-                    arrayOf(Manifest.permission.READ_MEDIA_IMAGES),
-                    REQ_READ_MEDIA_IMAGES,
-                )
-            }
+    private fun needsReadMediaImages(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) !=
+            PackageManager.PERMISSION_GRANTED
+
+    /**
+     * 弹出 `READ_MEDIA_IMAGES` 的申请框（必须在 UI 线程调用）。
+     *
+     * 返回是否真的发出了申请：结果由 [onRequestPermissionsResult] 接住，再跑那次刷新；
+     * 发不出去时调用方要直接跑，否则这次 MethodChannel 调用永远不会回结果。
+     */
+    private fun requestReadMediaImages(): Boolean = runCatching {
+        requestPermissions(
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES),
+            REQ_READ_MEDIA_IMAGES,
+        )
+    }.isSuccess
+
+    /**
+     * 打开系统的「所有文件访问权限」设置页。
+     *
+     * MANAGE_EXTERNAL_STORAGE 没有运行时弹窗这回事（`requestPermissions` 对它无效），
+     * 只能由用户在设置里手动开。以前失败时只回一句「请确认已授予」，用户不知道去
+     * 哪里开；这里把那页直接顶出来，没有该入口的机型退到「所有文件访问权限」列表、
+     * 再退到本应用详情页。必须在 UI 线程调用。
+     */
+    private fun openAllFilesSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val intents = listOf(
+            Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:$packageName"),
+            ),
+            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$packageName"),
+            ),
+        )
+        for (intent in intents) {
+            if (runCatching { startActivity(intent) }.isSuccess) return
         }
     }
 
@@ -399,12 +463,20 @@ class MainActivity : FlutterActivity() {
             append("; 真实路径=").append(realPath(uri) ?: "拿不到")
             append("; 目录可建文件=").append(if (treeUri != null) "试过但失败" else "未提供目录")
         }
+        val needAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasAllFiles()
+        val message = if (needAllFiles) {
+            "刷新失败：需要在系统设置里允许「所有文件访问权限」后重试（原图未被改动）"
+        } else {
+            "刷新失败：请确认已授予「所有文件访问权限」（原图未被改动）"
+        }
         return mapOf(
             "ok" to false,
             "newUri" to uri.toString(),
             "newName" to name,
+            // 调用方据此把「所有文件访问权限」设置页顶出来（见 refreshDate）。
+            "needAllFiles" to needAllFiles,
             "diagnosis" to diag,
-            "message" to "刷新失败：请确认已授予「所有文件访问权限」（原图未被改动）",
+            "message" to message,
         )
     }
 
