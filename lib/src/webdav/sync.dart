@@ -624,6 +624,12 @@ class SyncEngine {
         // 本机没有副本就下载一份——复制时拿到的就是**原图**而不是缩略图。
         if (b.photo != name) _markPhoto(b.id, name);
         if (localLength != null) continue;
+        // 本机已经有这张原图、只是它不在 `media/` 里（就是记录自己的 `path`）：
+        // 那一份正是**本机上传上去的**，不必再下载一份放 media/。以前只查 media/，
+        // 于是上传原图的设备下一轮会把自己传的原图下回来，而 pruneMedia 以
+        // 「记录引用了 photo」为保留清单 → 副本永不回收，每台设备常驻两份原图
+        // （几百张时是几百 MB），汇总里还白报「下载原图 N 张」。
+        if (await _hasLocalOriginal(b, remoteEntry.size)) continue;
         try {
           final got = await client.get(remoteEntry.url, limit: maxPhotoBytes);
           final bytes = got.bytes;
@@ -684,6 +690,24 @@ class SyncEngine {
     // 已被删除的记录不要再动它：墓碑只需要同步删除，不需要原图文件名。
     if (cur == null || cur.deleted || cur.photo == name) return;
     store.put(cur.copyWith(photo: name));
+  }
+
+  /// 本机是否已经有这张原图（记录自己的 `path`，不是 `media/` 里那份同步副本）。
+  ///
+  /// 判据只有字节数：远端 `photos/<id>.<ext>` 就是这条记录的原图，`path` 也是这条
+  /// 记录自己的本机原图，两者是同一张图；大小一致就足够判「不必再下载」。
+  /// 拿不到大小（平台不支持 / 远端没给 Content-Length / 记录没有 path）时返回 false，
+  /// 行为与以前完全一致——宁可多下一份，也不要让另一台设备缺图。
+  Future<bool> _hasLocalOriginal(Bill b, int remoteSize) async {
+    if (b.path.isEmpty || remoteSize <= 0) return false;
+    final source = _photoSource;
+    if (source == null) return false;
+    try {
+      final len = await source.originalLength(b.path);
+      return len != null && len == remoteSize;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// 上传用的字节：先用记录里的本机原图（Android 走 SAF / 桌面走文件系统），
