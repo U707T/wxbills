@@ -507,4 +507,236 @@ void main() {
     await deleteTempDirectory(root);
     await deleteTempDirectory(dirs.root);
   });
+
+  // ------------------------------------------- 跨设备同图：两端各自先扫描（合并）
+
+  /// 造一个「本机已经扫描过这张图」的场景：一条 path 指向真实文件的本机记录。
+  ///
+  /// 与 [FakePhotoSource.listImages] 用的是同一套元信息（真实文件的大小与 mtime），
+  /// 所以这条记录走的是增量扫描的「没变化」分支，不会被重新识别。
+  Future<({Directory root, AppDirs dirs, BillStore store, Scanner scanner, String path, int size, int modified})>
+  scannedLocally() async {
+    final (root, dirs, store) = await setup();
+    final album = Directory('${root.path}/album')..createSync();
+    final shot = File('${album.path}/shot.png');
+    shot.writeAsBytesSync(List<int>.filled(1200, 3));
+    shot.setLastModifiedSync(DateTime(2026, 3, 4, 5, 6, 7));
+    final source = FakePhotoSource(album);
+    final scanner = Scanner(store: store, source: source, dirs: dirs);
+    store.addFolder(album.path, 'album');
+    return (
+      root: root,
+      dirs: dirs,
+      store: store,
+      scanner: scanner,
+      path: shot.path,
+      size: shot.lengthSync(),
+      modified: shot.statSync().modified.millisecondsSinceEpoch,
+    );
+  }
+
+  test('两端各自先扫描：同一张图合并成一条，不新建也不丢金额', () async {
+    final s = await scannedLocally();
+    // 本机这条已经识别出金额（并手工确认过），另一台设备也有同图同金额的记录
+    s.store.put(
+      Bill(
+        id: 'local-1',
+        name: 'shot.png',
+        path: s.path,
+        amountCents: 6650,
+        confidence: 0.95,
+        manual: true,
+        fileModified: s.modified,
+        importedAt: 2000,
+        updatedAt: 2000,
+        size: s.size,
+      ),
+    );
+    s.store.put(
+      Bill(
+        id: 'remote-1',
+        name: 'shot.png',
+        path: '',
+        amountCents: 6650,
+        confidence: 0.95,
+        manual: false,
+        fileModified: 1,
+        importedAt: 1,
+        updatedAt: 1,
+        size: s.size,
+      ),
+    );
+
+    final r = await s.scanner.scanAll();
+
+    expect(s.store.count, 1, reason: '同图两条记录必须收敛成一条（否则合计翻倍）');
+    expect(s.store.allIncludingDeleted.length, 2, reason: '另一条留墓碑，不能凭空消失');
+    final survivor = s.store.byId('local-1')!;
+    expect(survivor.deleted, isFalse);
+    expect(survivor.amountCents, 6650, reason: '合并不能把已识别的金额清成未识别');
+    expect(survivor.manual, isTrue, reason: '手工确认过的标记要保留');
+    expect(survivor.path, s.path, reason: '幸存者仍代表这个本机文件');
+    final loser = s.store.byId('remote-1')!;
+    expect(loser.deleted, isTrue);
+    expect(loser.path, isEmpty, reason: '同一个文件不能同时挂两条记录');
+    expect(r.message, contains('已合并'));
+
+    // 幂等：再扫一次不该再合并、也不该新建
+    final r2 = await s.scanner.scanAll();
+    expect(s.store.count, 1);
+    expect(r2.message, isNot(contains('已合并')));
+
+    await deleteTempDirectory(s.root);
+    await deleteTempDirectory(s.dirs.root);
+  });
+
+  test('两端同图但一方还没识别出金额：本轮不合并，只提示待人工确认', () async {
+    final s = await scannedLocally();
+    // 本机已识别；远端那条金额还是空（另一台设备没认出来）
+    s.store.put(
+      Bill(
+        id: 'local-1',
+        name: 'shot.png',
+        path: s.path,
+        amountCents: 6650,
+        confidence: 0.95,
+        manual: false,
+        fileModified: s.modified,
+        importedAt: 2000,
+        updatedAt: 2000,
+        size: s.size,
+      ),
+    );
+    s.store.put(
+      Bill(
+        id: 'remote-1',
+        name: 'shot.png',
+        path: '',
+        amountCents: null,
+        confidence: 0,
+        manual: false,
+        fileModified: 1,
+        importedAt: 1,
+        updatedAt: 3000,
+        size: s.size,
+      ),
+    );
+
+    final r = await s.scanner.scanAll();
+
+    expect(s.store.count, 2, reason: '金额没对上一律不合并（mergeBill 会把金额清空）');
+    expect(
+      s.store.byId('local-1')!.amountCents,
+      6650,
+      reason: '本机已识别的金额不能被清成未识别',
+    );
+    expect(s.store.byId('remote-1')!.deleted, isFalse);
+    expect(s.store.byId('remote-1')!.path, isEmpty);
+    expect(r.message, contains('未自动合并'));
+
+    await deleteTempDirectory(s.root);
+    await deleteTempDirectory(s.dirs.root);
+  });
+
+  test('两端同图但金额不同：不合并，两条金额都不动', () async {
+    final s = await scannedLocally();
+    s.store.put(
+      Bill(
+        id: 'local-1',
+        name: 'shot.png',
+        path: s.path,
+        amountCents: 6650,
+        confidence: 0.95,
+        manual: false,
+        fileModified: s.modified,
+        importedAt: 2000,
+        updatedAt: 2000,
+        size: s.size,
+      ),
+    );
+    s.store.put(
+      Bill(
+        id: 'remote-1',
+        name: 'shot.png',
+        path: '',
+        amountCents: 6700,
+        confidence: 0.95,
+        manual: false,
+        fileModified: 1,
+        importedAt: 1,
+        updatedAt: 1,
+        size: s.size,
+      ),
+    );
+
+    final r = await s.scanner.scanAll();
+
+    expect(s.store.count, 2, reason: '金额不同说明有一条是错的，谁对谁错程序判断不了');
+    expect(s.store.byId('local-1')!.amountCents, 6650);
+    expect(s.store.byId('remote-1')!.amountCents, 6700);
+    expect(s.store.byId('local-1')!.deleted, isFalse);
+    expect(s.store.byId('remote-1')!.deleted, isFalse);
+    expect(r.message, contains('未自动合并'));
+
+    await deleteTempDirectory(s.root);
+    await deleteTempDirectory(s.dirs.root);
+  });
+
+  test('两端 id 互换：幸存者仍是同一条（不会两边互相打成墓碑）', () async {
+    // 两次跑用的是同一个「同图对」，只把谁是本机、谁是远端换一下。
+    // 两台设备各跑一次时，若幸存者不同，两条记录会被**分别**打成墓碑，
+    // 下一次同步两条都变成删除 —— 直接少一笔账。
+    Future<void> runOnce({
+      required String localId,
+      required String remoteId,
+    }) async {
+      final s = await scannedLocally();
+      s.store.put(
+        Bill(
+          id: localId,
+          name: 'shot.png',
+          path: s.path,
+          amountCents: 6650,
+          confidence: 0.95,
+          manual: false,
+          fileModified: s.modified,
+          importedAt: 2000,
+          updatedAt: 2000,
+          size: s.size,
+        ),
+      );
+      s.store.put(
+        Bill(
+          id: remoteId,
+          name: 'shot.png',
+          path: '',
+          amountCents: 6650,
+          confidence: 0.95,
+          manual: false,
+          fileModified: 1,
+          importedAt: 1,
+          updatedAt: 1,
+          size: s.size,
+        ),
+      );
+
+      await s.scanner.scanAll();
+
+      expect(s.store.count, 1, reason: '同图必须收敛成一条');
+      expect(
+        s.store.byId('local-1')!.deleted,
+        isFalse,
+        reason: '幸存者必须是 id 字典序最小的那条，两端算出来要一致',
+      );
+      expect(s.store.byId('remote-1')!.deleted, isTrue);
+      // 幸存者始终带本机路径（不管它是「本机记录」还是「远端记录」）
+      expect(s.store.byId('local-1')!.path, s.path);
+
+      await deleteTempDirectory(s.root);
+      await deleteTempDirectory(s.dirs.root);
+    }
+
+    await runOnce(localId: 'local-1', remoteId: 'remote-1');
+    await runOnce(localId: 'remote-1', remoteId: 'local-1');
+  });
 }
