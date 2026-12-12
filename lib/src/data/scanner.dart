@@ -354,8 +354,8 @@ class Scanner {
       final names = pendingDuplicateNames.isEmpty
           ? ''
           : '（如 ${pendingDuplicateNames.join(' / ')}）';
-      parts.add('$pendingDuplicate 张同名同大小但金额不同，'
-          '未自动合并，请人工确认重复$names');
+      parts.add('$pendingDuplicate 张同名同大小的记录金额对不上'
+          '（一方未识别或金额不同），未自动合并，请人工确认重复$names');
     }
     if (failed > 0) parts.add('$failed 张未识别');
     if (loadFailed > 0) {
@@ -495,8 +495,9 @@ class Scanner {
     //    thumb / photo 的文件名由 id 生成（两台设备算出来不同），SAF 的 mtime 还可能
     //    恒为 0；而这个键已经在本函数上面那段认领里被当作「同一张图」的判据。
     //  * 两边都必须**各自唯一**：一多就说明是「同名的另一张截图」，宁可漏合并。
-    //  * 金额必须一致（或一方还没识别出金额）：金额不同的两条里一定有一条是错的，
-    //    程序分不出谁对谁错，**不猜**，只在扫描摘要里留「待人工确认重复」。
+    //  * 金额必须**两边都非空且相等**：一方还没识别时合并会把已有金额清空
+    //    （mergeBill 是整条 LWW），金额不同时谁对谁错程序判断不了 —— 都不猜，
+    //    只在扫描摘要里留「待人工确认重复」，等下一轮识别出来再合并。
     //
     // 幸存者的 id 必须由**两台设备算出来同一个**（按 id 字典序）：否则两台设备各把
     // 对方那条打成墓碑，下一次同步两条都变成删除 —— 会直接少一笔账。
@@ -527,10 +528,17 @@ class Scanner {
         }
         final r = entry.value.single;
         final l = locals.single;
-        if (l.amountCents != r.amountCents &&
-            l.amountCents != null &&
-            r.amountCents != null) {
-          // 两张同图却记了两个金额：把哪条删掉都可能是错账，留给用户看。
+        // 只合并「两边都已识别出金额、且金额一致」的记录。
+        //
+        // 一方金额为空（还没识别 / 刚被撤回）时**不合并**：[mergeBill] 是整条 LWW，
+        // `folded` 可能是金额为空的那条，合并会把本机已经识别、甚至手工确认过的金额
+        // 一起清成「未识别」——那正是这条修复要防的「静默错账」。留到下一轮：
+        // 两边都识别出来再合并，本轮只把它记成「待人工确认重复」。
+        //
+        // 金额不同的两条里一定有一条是错的，程序分不出谁对谁错，同样不猜。
+        final la = l.amountCents;
+        final ra = r.amountCents;
+        if (la == null || ra == null || la != ra) {
           pendingDuplicate++;
           if (pendingNames.length < 2) pendingNames.add(l.name);
           continue;
@@ -544,12 +552,16 @@ class Scanner {
           name: folded.name,
           amountCents: folded.amountCents,
           confidence: folded.confidence,
-          manual: folded.manual,
+          // 一方手工确认过，合并后这条仍是手工的：否则下一轮扫描会把它当自动结果
+          // 覆盖掉（README 承诺「重新扫描永远不会覆盖手工结果」）。
+          manual: l.manual || r.manual,
           note: folded.note,
           importedAt: folded.importedAt,
           updatedAt: folded.updatedAt,
-          thumb: folded.thumb.isNotEmpty ? folded.thumb : l.thumb,
-          photo: folded.photo.isNotEmpty ? folded.photo : l.photo,
+          // 缩略图 / 原图名字优先用**本机这条**的：`folded` 可能是另一端的记录，
+          // 它的 `thumb` 指向本机还没下载的文件，照抄会让封面永久空白。
+          thumb: l.thumb.isNotEmpty ? l.thumb : folded.thumb,
+          photo: l.photo.isNotEmpty ? l.photo : folded.photo,
           // 本机文件属性永远用本机这条的：合并完这条记录仍代表这个文件
           path: l.path,
           folder: l.folder,
