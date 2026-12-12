@@ -5,7 +5,8 @@
 
       · INTERNET：WebDAV 同步必需。
       · READ_MEDIA_IMAGES（Android 13+）：扫描相册里的图片记录（SAF 授权之外，
-        「刷新日期」要按文件名/路径反查 MediaStore 记录）。
+        「刷新日期」要按文件名/路径反查 MediaStore 记录）。这是**运行时权限**，
+        写在这里不等于已授予 —— MainActivity 在「刷新日期」前会主动请求一次。
       · MANAGE_EXTERNAL_STORAGE（Android 11+）：只有「刷新日期」用得到 ——
         改别的应用创建的图片的入库时间（date_added）必须靠它。
         需要用户到系统设置里手动开「所有文件访问权限」；不给也能正常浏览/识别/同步。

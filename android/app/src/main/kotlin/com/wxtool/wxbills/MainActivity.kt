@@ -1,7 +1,9 @@
 package com.wxtool.wxbills
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
@@ -173,6 +175,9 @@ class MainActivity : FlutterActivity() {
             result.error("bad_args", "缺少 uri", null)
             return
         }
+        // Android 13+ 首次刷新前先把 READ_MEDIA_IMAGES 要到手（不阻塞本次刷新）：
+        // 没有它，路线 0/A 在这类机型上默认不可达，只剩「重建新图」这一条路。
+        requestReadMediaImages()
         bg.execute {
             val outcome = try {
                 refresh(uri, tree)
@@ -188,6 +193,34 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun post(block: () -> Unit) = runOnUiThread(block)
+
+    /**
+     * 尽力而为地请求 `READ_MEDIA_IMAGES`（Android 13+）。
+     *
+     * 这个权限在 Android 13 起是**运行时权限**：只写进 manifest 不等于已授予。
+     * 不请求的话路线 A（直接改 MediaStore 的 date_added）永远查不到别的应用创建的
+     * 截图，`refresh()` 只能一路退化到 B / B2「重建新图 + 删原图」——文件身份变了、
+     * 还多一次写盘。这里只请求，不改流程：`refresh()` 里所有用到 MediaStore 的地方
+     * 本来就 `runCatching` 兜底 + 三级退化，未授予时行为与以前完全一致，
+     * 授予后从下一次刷新开始生效。
+     *
+     * 全文件访问权限（MANAGE_EXTERNAL_STORAGE）没有运行时弹窗，只能在系统设置里开，
+     * 代码侧只读 `Environment.isExternalStorageManager()` 判断，不做跳转。
+     */
+    private fun requestReadMediaImages() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        post {
+            val granted = checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) ==
+                PackageManager.PERMISSION_GRANTED
+            if (granted) return@post
+            runCatching {
+                requestPermissions(
+                    arrayOf(Manifest.permission.READ_MEDIA_IMAGES),
+                    REQ_READ_MEDIA_IMAGES,
+                )
+            }
+        }
+    }
 
     /**
      * 「刷新日期」主流程。返回给 Dart 的 map：
@@ -640,5 +673,8 @@ class MainActivity : FlutterActivity() {
 
     private companion object {
         const val CHANNEL = "wxbills/scan"
+
+        /** 「刷新日期」前请求 READ_MEDIA_IMAGES 用的请求码（结果不需处理）。 */
+        const val REQ_READ_MEDIA_IMAGES = 1001
     }
 }
