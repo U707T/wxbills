@@ -324,6 +324,45 @@ void main() {
     await deleteTempDirectory(dirs.root);
   });
 
+  test('两个目录里各有一份同一张图：合并成一条，不留两条记录翻倍', () async {
+    final (root, dirs, store) = await setup();
+    // 相册 + 它的备份目录：同一个文件的两份副本，名字与字节数都一样
+    final album = Directory('${root.path}/album')..createSync();
+    final backup = Directory('${root.path}/backup')..createSync();
+    writeImage(album, 'same.png', modified: DateTime(2026, 3, 4, 5, 6, 7));
+    File('${album.path}/same.png').copySync('${backup.path}/same.png');
+
+    final source = FakePhotoSource(root);
+    final scanner = Scanner(store: store, source: source, dirs: dirs);
+    store.addFolder(album.path, 'album');
+    store.addFolder(backup.path, 'backup');
+    await scanner.scanAll();
+    expect(store.count, 2, reason: '两个路径先各自建一条记录（这一步是现状，不是缺陷）');
+
+    // 两条都识别出同一个金额（真实场景里同一张图必然识别成同一个数）
+    for (final b in store.bills) {
+      store.setAmount(b.id, 6650);
+    }
+    await store.save();
+
+    final r = await scanner.scanAll();
+
+    expect(store.count, 1, reason: '同图两条记录必须收敛成一条（否则列表两行、合计翻倍）');
+    expect(store.allIncludingDeleted.length, 2, reason: '另一条留墓碑，不能凭空消失');
+    final survivor = store.bills.single;
+    expect(survivor.amountCents, 6650);
+    expect(survivor.path, endsWith('same.png'));
+    expect(r.message, contains('已合并'));
+
+    // 幂等：再扫一次不该再合并、也不该给被打掉的那份副本重建记录
+    final r2 = await scanner.scanAll();
+    expect(store.count, 1);
+    expect(r2.message, isNot(contains('已合并')));
+
+    await deleteTempDirectory(root);
+    await deleteTempDirectory(dirs.root);
+  });
+
   // ---------------------------------------------------------------- 改名 / 移动
 
   test('图片改名：按文件指纹把旧记录接回新路径，手工金额/备注不丢、不打墓碑', () async {
@@ -524,14 +563,19 @@ void main() {
     final source = FakePhotoSource(album);
     final scanner = Scanner(store: store, source: source, dirs: dirs);
     store.addFolder(album.path, 'album');
+    // path / size / modified 一律取「列目录返回的那份」——生产代码里的
+    // Bill.path 就是这么来的。手拼 `'${dir.path}/shot.png'` 在 Windows 上
+    // 分隔符与 dart:io 返回的不一致，会让下面几个合并用例配不上已有记录，
+    // 表现成「合并分支根本没走到」的假失败。
+    final ref = (await source.listImages(album.path, folderId: '')).single;
     return (
       root: root,
       dirs: dirs,
       store: store,
       scanner: scanner,
-      path: shot.path,
-      size: shot.lengthSync(),
-      modified: shot.statSync().modified.millisecondsSinceEpoch,
+      path: ref.path,
+      size: ref.size,
+      modified: ref.modified,
     );
   }
 

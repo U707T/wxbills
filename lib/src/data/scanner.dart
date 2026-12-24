@@ -136,6 +136,7 @@ class Scanner {
     var reassociated = 0;
     var claimed = 0;
     var merged = 0;
+    var mergedLocal = 0;
     var pendingDuplicate = 0;
     final pendingDuplicateNames = <String>[];
     final alias = <String, Bill>{};
@@ -144,6 +145,7 @@ class Scanner {
       reassociated = re.reassociated;
       claimed = re.claimed;
       merged = re.merged;
+      mergedLocal = re.mergedLocal;
       pendingDuplicate = re.pendingDuplicate;
       pendingDuplicateNames.addAll(re.pendingNames);
       alias.addAll(re.byNewPath);
@@ -348,6 +350,9 @@ class Scanner {
     if (reassociated > 0) parts.add('$reassociated 条记录按新路径重新关联');
     if (claimed > 0) parts.add('$claimed 条其他设备的记录认领了新图片');
     if (merged > 0) parts.add('$merged 条跨设备重复记录已合并');
+    if (mergedLocal > 0) {
+      parts.add('$mergedLocal 条重复记录已合并（同一张图在两个目录里各有一份）');
+    }
     if (pendingDuplicate > 0) {
       // 不自动合并就必须说出来：不说的话用户只会看到「同一张收款单怎么有两行」，
       // 而合计已经翻倍了。
@@ -411,7 +416,26 @@ class Scanner {
       for (final b in store.allIncludingDeleted)
         if (!b.deleted && b.path.isEmpty && b.size > 0 && b.name.isNotEmpty) b,
     ];
-    if (fresh.isEmpty && remoteOnly.isEmpty) return const _ReassociateResult();
+
+    // 本机两个目录里各有一份同一张图（两条记录**都有** path）：这与「路径消失 /
+    // 跨设备重复」是两回事，任何时候都可能存在，所以先单独收敛一次。
+    // 必须在下面的早退之前跑：相册和备份目录都被导入时，扫描的常态就是
+    // `fresh` 和 `remoteOnly` 都为空，早退会把本机重复原样留在账本里。
+    var mergedLocal = 0;
+    var pendingDuplicate = 0;
+    final pendingNames = <String>[];
+    mergedLocal = _mergeLocalDuplicates(byPath, alive, (name) {
+      pendingDuplicate++;
+      if (pendingNames.length < 2) pendingNames.add(name);
+    }).merged;
+
+    if (fresh.isEmpty && remoteOnly.isEmpty) {
+      return _ReassociateResult(
+        mergedLocal: mergedLocal,
+        pendingDuplicate: pendingDuplicate,
+        pendingNames: pendingNames,
+      );
+    }
 
     // 旧的「路径消失」候选。三个前提缺一不可，否则「不在列表里」不代表文件换了路径：
     //  1. 记录属于本机某个目录（别的设备同步来的路径本来就不在本机）；
@@ -502,8 +526,6 @@ class Scanner {
     // 幸存者的 id 必须由**两台设备算出来同一个**（按 id 字典序）：否则两台设备各把
     // 对方那条打成墓碑，下一次同步两条都变成删除 —— 会直接少一笔账。
     var merged = 0;
-    var pendingDuplicate = 0;
-    final pendingNames = <String>[];
     if (remoteOnly.isNotEmpty) {
       final settled = {for (final b in byNewPath.values) b.id};
       final byKeyLocal = <String, List<Bill>>{};
@@ -590,10 +612,83 @@ class Scanner {
       reassociated: reassociated,
       claimed: claimed,
       merged: merged,
+      mergedLocal: mergedLocal,
       pendingDuplicate: pendingDuplicate,
       pendingNames: pendingNames,
       byNewPath: byNewPath,
     );
+  }
+
+  /// 本机两个目录里各有一份同一张图时，把两条记录收敛成一条。
+  ///
+  /// 触发场景：相册和它的备份目录都被导入（手机自动备份到 PC 的相机胶卷目录、
+  /// 或者用户把两个文件夹都授权进来）。同一个文件在两条路径下各算一条记录，
+  /// 列表两行、合计翻倍——旧逻辑只处理「另一边没有 path」的跨设备重复
+  /// （见上面那段跨设备合并），两条都有 path 的情况完全没管。
+  ///
+  /// 判据与跨设备合并**完全一致**（[_dupKey] 两边各自唯一、金额都非空且相等），
+  /// 只多一条「两边都必须本轮真列到过」：文件已被移走的那条交给收尾清理判墓碑。
+  ///
+  /// 幸存者按 id 字典序选，两台设备各扫一次也收敛到同一条，本机文件属性
+  /// （path/folder/size/fileModified/缩略图）永远跟着幸存者；被打掉的那条留墓碑，
+  /// 但**保留它自己的 path**：清空 path 会让那份副本下次扫描时又被当成新图，
+  /// 每轮都重建一条记录（等于白合并）。两条记录各自指向不同文件，按 path 建索引
+  /// 不会撞；主循环看到「这个路径的记录是墓碑」就直接跳过。
+  ({int merged, int pending}) _mergeLocalDuplicates(
+    Map<String, Bill> byPath,
+    Set<String> alive,
+    void Function(String name) onPending,
+  ) {
+    final byKey = <String, List<Bill>>{};
+    for (final b in store.allIncludingDeleted) {
+      if (b.deleted || b.path.isEmpty || b.size <= 0) continue;
+      // 这次没列出来（目录列失败 / 被移走）：交给收尾清理，别拿它去合并
+      if (!alive.contains(b.path)) continue;
+      byKey.putIfAbsent(_dupKey(b.name, b.size), () => []).add(b);
+    }
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    var merged = 0;
+    var pending = 0;
+    for (final entry in byKey.entries) {
+      // 三份以上一多就说明是「同名的另一张截图」，宁可漏合并（同跨设备合并的取舍）
+      if (entry.value.length != 2) continue;
+      final a = entry.value[0];
+      final b = entry.value[1];
+      final aa = a.amountCents;
+      final ba = b.amountCents;
+      // 一方未识别 / 金额不同：谁对谁错程序判断不了，本轮只提示人工确认
+      if (aa == null || ba == null || aa != ba) {
+        pending++;
+        onPending(a.name);
+        continue;
+      }
+      final keepA = a.id.compareTo(b.id) <= 0;
+      final keeper = keepA ? a : b;
+      final loser = keepA ? b : a;
+      // 共享字段沿用现有 LWW 语义（[mergeBill]），不另立规则
+      final folded = mergeBill(a, b);
+      final survivor = keeper.copyWith(
+        name: folded.name,
+        amountCents: folded.amountCents,
+        confidence: folded.confidence,
+        // 任一条手工确认过，合并后仍是手工的，否则下一轮扫描会覆盖它
+        manual: a.manual || b.manual,
+        note: folded.note,
+        importedAt: folded.importedAt,
+        updatedAt: folded.updatedAt,
+        deleted: false,
+      );
+      store.put(survivor);
+      final tombstone = loser.copyWith(deleted: true, updatedAt: now);
+      store.put(tombstone);
+      // 主循环靠 byPath 认出「这个路径已经有记录」：墓碑必须写回索引，否则
+      // 那份副本会被当成新图再建一条记录，等于白合并（见方法注释）。
+      byPath[loser.path] = tombstone;
+      byPath[keeper.path] = survivor;
+      merged++;
+    }
+    return (merged: merged, pending: pending);
   }
 
   /// 跨设备判重用的等价键：文件名（小写）+ 字节数。
@@ -751,6 +846,7 @@ class _ReassociateResult {
     this.reassociated = 0,
     this.claimed = 0,
     this.merged = 0,
+    this.mergedLocal = 0,
     this.pendingDuplicate = 0,
     this.pendingNames = const <String>[],
     this.byNewPath = const <String, Bill>{},
@@ -764,6 +860,9 @@ class _ReassociateResult {
 
   /// 两端各自先扫描导致的同图重复记录：已合并掉的数量。
   final int merged;
+
+  /// 本机两个目录里各有一份同一张图：已合并掉的数量（两条记录都有 path）。
+  final int mergedLocal;
 
   /// 同名同大小、但金额不同所以**没有**自动合并的数量（待人工确认）。
   final int pendingDuplicate;
